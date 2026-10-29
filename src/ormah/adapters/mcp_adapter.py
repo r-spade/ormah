@@ -23,6 +23,9 @@ _BASE_URL = f"http://localhost:{settings.port}"
 _DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
 _MAINTENANCE_TIMEOUT_SECONDS = 300.0
 _MAINTENANCE_POLL_INTERVAL_SECONDS = 1.0
+# Claude Code keeps a result up to this size inline instead of saving it to a file.
+# A margin over claude_maintenance_payload_max_chars; clients that do not know the key ignore it.
+_TOOL_META = {"run_maintenance": {"anthropic/maxResultSizeChars": 100_000}}
 
 
 def _coerce_list(value):
@@ -56,9 +59,11 @@ def create_mcp_server(
     base_url: str,
     default_space: str | None = None,
     session_id: str | None = None,
+    headers: dict[str, str] | None = None,
+    instructions: str | None = None,
 ) -> Server:
     """Create an MCP server that delegates to the HTTP API."""
-    server = Server("ormah")
+    server = Server("ormah", instructions=instructions)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -67,6 +72,7 @@ def create_mcp_server(
                 name=t["name"],
                 description=t["description"],
                 inputSchema=t["parameters"],
+                _meta=_TOOL_META.get(t["name"]),  # the alias: `meta=` goes on the wire as "meta"
             )
             for t in TOOLS
         ]
@@ -80,6 +86,7 @@ def create_mcp_server(
                 arguments,
                 default_space=default_space,
                 session_id=session_id,
+                **({"headers": headers} if headers else {}),
             )
             return [TextContent(type="text", text=result)]
         except httpx.ConnectError:
@@ -194,8 +201,12 @@ async def _dispatch(
     args: dict,
     default_space: str | None = None,
     session_id: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> str:
-    async with httpx.AsyncClient(base_url=base_url, timeout=_timeout_for_tool(name)) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url, timeout=_timeout_for_tool(name),
+        **({"headers": headers} if headers else {}),
+    ) as client:
         if name == "remember":
             body = {
                 "content": args["content"],
@@ -204,7 +215,7 @@ async def _dispatch(
             }
             if args.get("title"):
                 body["title"] = args["title"]
-            if args.get("space"):
+            if "space" in args:
                 body["space"] = args["space"]
             if args.get("tags"):
                 body["tags"] = _coerce_list(args["tags"])
@@ -215,7 +226,7 @@ async def _dispatch(
             if args.get("links"):
                 body["connections"] = [{"target": node_id} for node_id in _coerce_list(args["links"])]
             params = {}
-            if default_space:
+            if default_space and "space" not in args:
                 params["default_space"] = default_space
             resp = await client.post("/agent/remember", json=body, params=params)
             if not resp.is_success:
