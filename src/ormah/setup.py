@@ -94,7 +94,7 @@ LLM_PROVIDERS = [
         "Anthropic Claude Sonnet (higher cost)",
         "litellm",
         "ANTHROPIC_API_KEY",
-        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-5-5",
     ),
     ("OpenAI", "litellm", "OPENAI_API_KEY", "gpt-4.1-mini"),
     ("Google Gemini", "litellm", "GEMINI_API_KEY", "gemini/gemini-2.0-flash"),
@@ -1356,6 +1356,7 @@ _COST_PER_MTOK: dict[str, tuple[float, float]] = {
     # (input_cost, output_cost) per million tokens
     # More specific prefixes first — first match wins
     "claude-haiku": (1.0, 5.0),
+    "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet": (3.0, 15.0),
     "claude-opus": (15.0, 75.0),
     "gpt-5-mini": (0.25, 2.0),
