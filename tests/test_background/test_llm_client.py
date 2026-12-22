@@ -79,7 +79,7 @@ class TestOllamaInputWindow:
             def json(self):
                 return {"response": "{}"}
 
-        def fake_post(url, json=None, timeout=None):
+        def fake_post(url, json=None, **kwargs):
             sent.update(json)
             return _Resp()
 
