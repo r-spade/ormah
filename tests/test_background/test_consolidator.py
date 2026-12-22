@@ -237,3 +237,74 @@ def test_marking_precedes_demotion_so_a_crash_leaves_working_plus_marked(engine,
     node = engine.file_store.load(a)
     assert node.tier is Tier.working
     assert node.superseded_by is not None
+
+
+# --- about_self label -----------------------------------------------------
+
+
+def _source(engine, content, node_type=NodeType.fact, *, about_self=False, ingested=False):
+    node_id, _ = engine.remember(CreateNodeRequest(
+        content=content,
+        type=node_type,
+        about_self=about_self,
+        tags=["auto-ingested"] if ingested else [],
+    ))
+    return node_id
+
+
+def _self_label(engine, node_id):
+    """(has the tag, has the defines edge from self)."""
+    edge = engine.db.conn.execute(
+        "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'defines'",
+        (engine.user_node_id, node_id),
+    ).fetchone()
+    return "about_self" in engine.file_store.load(node_id).tags, edge is not None
+
+
+@pytest.mark.parametrize(
+    "ingested, result_type, labelled",
+    [
+        (True, "fact", False),
+        (True, "preference", True),
+        (True, "person", True),
+        (False, "fact", True),
+    ],
+)
+def test_consolidation_carries_the_self_label_only_when_it_is_valid(
+    engine, ingested, result_type, labelled
+):
+    from ormah.background.consolidator import _apply_consolidation
+
+    a = _source(engine, "source one about ports", about_self=True, ingested=ingested)
+    b = _source(engine, "source two about ports", ingested=True)
+
+    new_id = _apply_consolidation(engine, [a, b], "Ports", "merged body", result_type)
+
+    assert _self_label(engine, new_id) == (labelled, labelled)
+
+
+def test_an_explicit_source_without_the_label_does_not_validate_an_ingested_one(engine):
+    from ormah.background.consolidator import _apply_consolidation
+
+    a = _source(engine, "source one about ports", about_self=True, ingested=True)
+    b = _source(engine, "source two about ports")
+
+    new_id = _apply_consolidation(engine, [a, b], "Ports", "merged body", "fact")
+
+    assert _self_label(engine, new_id) == (False, False)
+
+
+@pytest.mark.parametrize("ingested", [True, False])
+def test_a_second_consolidation_still_knows_who_set_the_label(engine, ingested):
+    """A label that came only from ingestion must not turn explicit on the way."""
+    from ormah.background.consolidator import _apply_consolidation
+
+    a = _source(engine, "likes tabs", NodeType.preference, about_self=True, ingested=ingested)
+    b = _source(engine, "likes tabs a lot", NodeType.preference, ingested=True)
+    c = _source(engine, "the repo uses tabs", ingested=True)
+
+    first = _apply_consolidation(engine, [a, b], "Tabs", "merged body", "preference")
+    assert _self_label(engine, first) == (True, True)
+
+    second = _apply_consolidation(engine, [first, c], "Tabs", "merged body two", "fact")
+    assert _self_label(engine, second) == (not ingested, not ingested)

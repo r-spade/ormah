@@ -59,6 +59,10 @@ logger = logging.getLogger(__name__)
 # the agent looked at and chose not to link.
 _MAINTENANCE_EDGE_TYPES = frozenset({"none", *(edge.value for edge in EdgeType)})
 
+# The only types whose about_self label is trusted when the Extractor set it:
+# small ones label almost everything (#61).
+SELF_LABEL_TYPES = frozenset({NodeType.person, NodeType.preference})
+
 # Edge type factors for spreading activation scoring.
 # Higher factor = tighter structural link = more activation propagated.
 _EMBEDDING_SCHEMA_VERSION = 2
@@ -1786,10 +1790,22 @@ class MemoryEngine:
         ).fetchall()
         kept_incoming_edges = [dict(r) for r in kept_incoming]
 
+        # about_self is not unioned like the other tags: its tag and its edge follow one
+        # rule. The self node itself is never labelled.
+        carry_label = explicit_label = False
+        if self.user_node_id not in (kept.id, removed.id):
+            carry_label, explicit_label = self.carried_self_label(
+                [kept.id, removed.id], kept.type
+            )
+
         # Merge tags from removed into kept
-        removed_tags = set(removed.tags) - set(kept.tags)
-        if removed_tags:
-            kept.tags.extend(sorted(removed_tags))
+        incoming_tags = set(removed.tags) - {"about_self"}
+        if carry_label:
+            incoming_tags.add("about_self")
+        kept.tags.extend(sorted(incoming_tags - set(kept.tags)))
+        if explicit_label:
+            # Tagged auto-ingested, the kept node would lose this label in a later merge.
+            kept.tags = [t for t in kept.tags if t != "auto-ingested"]
 
         # Save kept node, re-index, re-embed
         # NOTE: index_single calls _remove_node internally which wipes edges,
@@ -1812,6 +1828,16 @@ class MemoryEngine:
 
                 # Skip self-loops
                 if new_source == new_target:
+                    continue
+
+                # Skip the removed node's about_self edge when its label is not carried.
+                # The self node's markdown keeps the entry: the index ignores a missing
+                # target, and undo_merge brings that target back.
+                if (
+                    not carry_label
+                    and edge["source_id"] == self.user_node_id
+                    and edge["edge_type"] == EdgeType.defines.value
+                ):
                     continue
 
                 # Skip if edge already exists in either direction
@@ -1911,12 +1937,31 @@ class MemoryEngine:
                 continue
             updated = False
             for c in neighbor.connections:
+                if (
+                    not carry_label
+                    and node_id == self.user_node_id
+                    and c.edge == EdgeType.defines
+                ):
+                    continue  # the about_self edge the remap above skipped
                 if c.target == removed.id:
                     c.target = kept.id
                     updated = True
             if updated:
                 neighbor.touch_updated()
                 self.file_store.save(neighbor)
+
+        # The edge remap covers a removed node that had the edge. This covers a label
+        # that had only the tag. connect() keeps one markdown entry per edge.
+        if carry_label and self.user_node_id and not self.db.conn.execute(
+            "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'defines'",
+            (self.user_node_id, kept.id),
+        ).fetchone():
+            self.connect(ConnectRequest(
+                source_id=self.user_node_id,
+                target_id=kept.id,
+                edge=EdgeType.defines,
+                weight=1.0,
+            ))
 
         # Markdown side of the supersession redirect: the promotion gate reads the
         # file, so the row alone is not enough. `updated` advances — unlike
@@ -2387,6 +2432,34 @@ class MemoryEngine:
             except Exception as e:
                 logger.warning("Onboarding nudge check failed: %s", e)
         return ""
+
+    def carried_self_label(self, source_ids: list[str], node_type: NodeType) -> tuple[bool, bool]:
+        """Decide whether a node built from *source_ids* gets their about_self label.
+
+        Returns (carried, explicit). The label is explicit when a source that has it is
+        not tagged auto-ingested; otherwise only the types in SELF_LABEL_TYPES carry it.
+        A source has the label by its tag or by its edge: re-indexing a node can drop
+        the incoming edge from the index.
+        """
+        placeholders = ",".join("?" * len(source_ids))
+        labelled = self.db.conn.execute(
+            f"""
+            SELECT EXISTS (
+                SELECT 1 FROM node_tags WHERE node_id = n.id AND tag = 'auto-ingested'
+            ) AS ingested
+            FROM nodes n
+            WHERE n.id IN ({placeholders}) AND (
+                EXISTS (SELECT 1 FROM node_tags WHERE node_id = n.id AND tag = 'about_self')
+                OR EXISTS (
+                    SELECT 1 FROM edges
+                    WHERE source_id = ? AND target_id = n.id AND edge_type = 'defines'
+                )
+            )
+            """,
+            [*source_ids, self.user_node_id],
+        ).fetchall()
+        explicit = any(not row["ingested"] for row in labelled)
+        return explicit or (bool(labelled) and node_type in SELF_LABEL_TYPES), explicit
 
     def _link_to_self(self, node: MemoryNode) -> None:
         """Create a defines edge from self node to the given node."""
@@ -2920,13 +2993,22 @@ class MemoryEngine:
 
             tags = mem.get("tags", []) + ["auto-ingested"] + (extra_tags or [])
 
+            # The Extractor may send the label as a tag, and the flag as a string such
+            # as "false".
+            about_self = node_type in SELF_LABEL_TYPES and (
+                str(mem.get("about_self")).lower() == "true" or "about_self" in tags
+            )
+            tags = [t for t in tags if t != "about_self"]
+            if about_self:
+                tags.append("about_self")
+
             if dry_run:
                 created.append({
                     "title": mem_title,
                     "content": mem_content,
                     "type": node_type.value,
                     "tags": tags,
-                    "about_self": mem.get("about_self", False),
+                    "about_self": about_self,
                     "confidence": confidence,
                 })
                 continue
@@ -2937,7 +3019,7 @@ class MemoryEngine:
                 title=mem_title,
                 tags=tags,
                 space=space,
-                about_self=mem.get("about_self", False),
+                about_self=about_self,
                 confidence=confidence,
             )
             node_id, _ = self.remember(req, agent_id=agent_id or "ingester")
@@ -3417,9 +3499,9 @@ GOOD: "Decided to use JWT tokens over session cookies for the API because the cl
 
 1. **Decisions with reasoning** (type: "decision") — The most valuable memory type. What was chosen, what was rejected, and WHY. The reasoning prevents re-litigating the same decision in future sessions. Always name the alternatives.
 
-2. **User corrections and "no" moments** (type: "preference" or "decision") — When the user pushed back, said "no", or corrected the AI. These reveal unstated preferences. Set about_self=true.
+2. **User corrections and "no" moments** (type: "preference" or "decision") — When the user pushed back, said "no", or corrected the AI. These reveal unstated preferences.
 
-3. **Preferences and opinions** (type: "preference") — Must be specific. "Prefers map/filter over for loops, avoids classes unless modeling state" not "prefers functional style". Set about_self=true — this marks the memory as user-related for recall and whisper.
+3. **Preferences and opinions** (type: "preference") — Must be specific. "Prefers map/filter over for loops, avoids classes unless modeling state" not "prefers functional style".
 
 4. **Architecture and design patterns** (type: "fact" or "concept") — HOW the system works, not just what it does. Include the constraints that shaped the design. Name specific files, modules, patterns.
 
@@ -3429,7 +3511,7 @@ GOOD: "Decided to use JWT tokens over session cookies for the API because the cl
 
 7. **Surprising findings** (type: "observation") — Bugs with non-obvious causes, unexpected library behavior, performance discoveries. These are high-value because they prevent repeat mistakes.
 
-8. **Personal identity facts** (type: "person" or "fact") — Name, role, email, location, team. Set about_self=true — person nodes get promoted to core tier.
+8. **Personal identity facts** (type: "person" or "fact") — Name, role, email, location, team.
 
 ## What NOT to extract
 
@@ -3452,7 +3534,7 @@ For each memory:
 - "type": One of: fact, decision, preference, event, person, project, concept, procedure, goal, observation. Choose carefully — type affects how the memory is weighted, stored, and retrieved.
 - "title": 5-12 words. Must be specific enough to distinguish this memory from related ones. The title is heavily weighted in search — make it count. BAD: "Database choice". GOOD: "Chose SQLite over Postgres for local-first single-user index".
 - "tags": 2-5 tags. Include the project name if mentioned, technology names, and domain terms. Tags are indexed for search.
-- "about_self": true if about the user's identity, preferences, or personal information. This triggers special handling: person types get promoted to core memory; user-related memories are marked for recall and whisper.
+- "about_self": true only when "type" is "person" or "preference" and the memory is about the user: who they are, or what they prefer. False for every other type, even when the user said it or did it. This triggers special handling: person types get promoted to core memory; user-related memories are marked for recall and whisper.
 - "confidence": 0.0-1.0. Use 1.0 for explicit statements by the user. Use 0.7-0.9 for clear but unstated implications. Use 0.4-0.6 for inferences you're less sure about. Low confidence memories are penalized in search ranking, so be honest.
 
 Return: {{"memories": [...]}}

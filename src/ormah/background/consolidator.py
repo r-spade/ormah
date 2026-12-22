@@ -134,35 +134,33 @@ def _apply_consolidation(
         space=space,
         tags=["consolidated"],
     )
+    carry_label, explicit_label = engine.carried_self_label(node_ids, req.type)
+    if carry_label and not explicit_label:
+        # Keep the origin of the label, or the next consolidation would trust it.
+        req.tags.append("auto-ingested")
     new_id, _ = engine.remember(req, agent_id="consolidator")
 
     # Transfer identity edges
-    if engine.user_node_id:
-        has_identity = conn.execute(
-            f"SELECT 1 FROM edges WHERE source_id = ? AND edge_type = 'defines' "
-            f"AND target_id IN ({placeholders}) LIMIT 1",
-            [engine.user_node_id] + node_ids,
-        ).fetchone()
-        if has_identity:
-            try:
-                engine.connect(ConnectRequest(
-                    source_id=engine.user_node_id,
-                    target_id=new_id,
-                    edge=EdgeType.defines,
-                    weight=1.0,
-                ))
-            except Exception:
-                pass
-            new_node = engine.file_store.load(new_id)
-            if new_node and "about_self" not in new_node.tags:
-                new_node.tags.append("about_self")
-                new_node.touch_updated()
-                engine.file_store.save(new_node)
-                with engine.db.transaction() as tx_conn:
-                    tx_conn.execute(
-                        "INSERT OR IGNORE INTO node_tags (node_id, tag) VALUES (?, 'about_self')",
-                        (new_id,),
-                    )
+    if engine.user_node_id and carry_label:
+        try:
+            engine.connect(ConnectRequest(
+                source_id=engine.user_node_id,
+                target_id=new_id,
+                edge=EdgeType.defines,
+                weight=1.0,
+            ))
+        except Exception:
+            pass
+        new_node = engine.file_store.load(new_id)
+        if new_node and "about_self" not in new_node.tags:
+            new_node.tags.append("about_self")
+            new_node.touch_updated()
+            engine.file_store.save(new_node)
+            with engine.db.transaction() as tx_conn:
+                tx_conn.execute(
+                    "INSERT OR IGNORE INTO node_tags (node_id, tag) VALUES (?, 'about_self')",
+                    (new_id,),
+                )
 
     # Create derived_from edges, record supersession, then demote originals to archival.
     # Mark BEFORE demoting (#223): crashing between the two leaves the node working +
