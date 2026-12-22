@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Prefer the installed runtime: a session PATH can start with a project venv that has its own ormah.
+PATH="${HOME:-}/.local/bin:$PATH"
+
 if ! command -v ormah >/dev/null 2>&1; then
     echo "Ormah plugin requires the local 'ormah' runtime. Run /ormah:setup." >&2
     exit 1
