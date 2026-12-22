@@ -40,7 +40,7 @@ def get_adapter(settings, num_ctx: int | None = None) -> LLMAdapter | None:
     if provider == "litellm":
         from ormah.background.llm.litellm_adapter import LiteLLMAdapter
 
-        return LiteLLMAdapter(model=settings.llm_model, timeout=timeout)
+        return LiteLLMAdapter(model=settings.llm_model, timeout=timeout, num_ctx=num_ctx)
 
     if provider == "none":
         return None

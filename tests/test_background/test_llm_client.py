@@ -38,7 +38,7 @@ class TestConsolidationRoute:
 
         llm_client.llm_generate(settings, "prompt", route="consolidation")
 
-        assert captured_num_ctx["num_ctx"] == 16096  # 24000/2 chars-per-token + 4096 output
+        assert captured_num_ctx["num_ctx"] == 28352  # 24000 bytes + 256 template + 4096 output
 
     def test_shared_maintenance_adapter_still_omits_num_ctx(self, settings, captured_num_ctx):
         """auto_linker, conflict_detector and duplicate_merger share this adapter and must not
@@ -59,7 +59,7 @@ class TestConsolidationRoute:
         settings.consolidation_max_prompt_chars = 40000
         llm_client.llm_generate(settings, "prompt", route="consolidation")
 
-        assert captured_num_ctx["num_ctx"] == 24096, "the cache was not rebuilt after reset"
+        assert captured_num_ctx["num_ctx"] == 44352, "the cache was not rebuilt after reset"
 
 
 class TestOllamaInputWindow:
@@ -89,7 +89,9 @@ class TestOllamaInputWindow:
 
         OllamaAdapter(model="m", num_ctx=16096).generate("p")
         assert sent["options"]["num_ctx"] == 16096
+        assert sent["truncate"] is False and sent["shift"] is False
 
         sent.clear()
         OllamaAdapter(model="m").generate("p")
         assert "num_ctx" not in sent["options"]
+        assert "truncate" not in sent and "shift" not in sent

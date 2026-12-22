@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from ormah.background.llm import get_adapter
 from ormah.background.llm.ollama_adapter import OllamaAdapter
 from ormah.background.llm.litellm_adapter import LiteLLMAdapter
@@ -115,6 +117,21 @@ def test_litellm_adapter_structured_response_options():
     assert call_kwargs["response_format"] == response_format
     assert call_kwargs["temperature"] == 0
     assert call_kwargs["max_tokens"] == 512
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("ollama/gemma3", 28352), ("ollama_chat/gemma3", 28352), ("gpt-4o", None)],
+)
+def test_litellm_pins_the_window_only_for_ollama_models(model, expected):
+    settings = _FakeSettings()
+    settings.llm_provider = "litellm"
+    settings.llm_model = model
+    mock_litellm = MagicMock()
+    with patch.dict(sys.modules, {"litellm": mock_litellm}):
+        get_adapter(settings, num_ctx=28352).generate("p")
+
+    assert mock_litellm.completion.call_args[1].get("num_ctx") == expected
 
 
 def test_litellm_adapter_failure():

@@ -60,6 +60,11 @@ class OllamaAdapter(LLMAdapter):
             "think": False,
             "options": options,
         }
+        if self.num_ctx is not None:
+            # Ollama lowers num_ctx to the model's own limit without telling the caller. A caller
+            # that pinned a window needs the whole prompt read, so ask for an error, not a trim.
+            payload["truncate"] = False
+            payload["shift"] = False
         if response_format and response_format.get("type") == "json_schema":
             payload["format"] = response_format.get("json_schema", {}).get("schema", "json")
         elif json_mode:

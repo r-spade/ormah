@@ -60,20 +60,8 @@ _adapter_initialised: bool = False
 _cached_consolidation_adapter: LLMAdapter | None = None
 _consolidation_adapter_initialised: bool = False
 
-# Chars per token assumed when converting a character budget into an input window. Latin-script
-# prose -- EN and PT-BR, which is what this store holds -- runs ~4 chars/token, so 2.0 asks for
-# roughly twice the tokens such a payload actually needs.
-#
-# That margin is NOT universal, and the direction matters: it only helps for content LESS dense
-# than 2 chars/token. A payload denser than that overruns the window we request. CJK is the known
-# case at ~1 char/token or worse -- a full 24000-char prompt is then ~24000 tokens against the
-# 16096 this asks for (24000/2 + llm_num_predict), and Ollama truncates the excess silently, which
-# is exactly the failure #192 exists to remove.
-#
-# A character budget cannot bound tokens; only the configured model's tokenizer can. This constant
-# buys headroom for the corpus ormah actually stores and is deliberately not a proof of fit.
-# Erring large costs KV cache; erring small costs a silently truncated prompt.
-_CHARS_PER_TOKEN = 2.0
+# Tokens the model's own chat template and BOS/EOS markers add around the prompt.
+_TEMPLATE_TOKENS = 256
 
 
 def reset_adapter() -> None:
@@ -95,15 +83,13 @@ def _get_or_create_adapter(settings) -> LLMAdapter | None:
 
 
 def _consolidation_num_ctx(settings) -> int:
-    """The input window the consolidation route needs, derived from the budget it packs against.
+    """The input window the consolidation route needs for its worst-case prompt.
 
-    Both sides of the call use the same number: the splitter fills at most
-    ``consolidation_max_prompt_chars``, and this converts that to tokens, leaving room for the
-    model's own output budget.
+    The finder packs at most ``consolidation_max_prompt_chars`` UTF-8 bytes. A text token covers
+    at least one byte, so one token per byte holds for any script, emoji or hash blob without
+    the model's tokenizer. The rest is room for the chat template and the model's output.
     """
-    return int(settings.consolidation_max_prompt_chars / _CHARS_PER_TOKEN) + (
-        settings.llm_num_predict
-    )
+    return settings.consolidation_max_prompt_chars + _TEMPLATE_TOKENS + settings.llm_num_predict
 
 
 def _get_or_create_consolidation_adapter(settings) -> LLMAdapter | None:

@@ -150,7 +150,7 @@ def test_run_consolidation_uses_settings_cap(engine, monkeypatch):
     engine.settings.consolidation_max_clusters_per_run = 3
     seen = {}
 
-    def fake_find(eng, limit):
+    def fake_find(eng, limit, max_bytes):
         seen["limit"] = limit
         return []
 
@@ -261,78 +261,92 @@ def test_consolidation_max_prompt_chars_rejects_below_floor(tmp_path, monkeypatc
         Settings(memory_dir=tmp_path)
 
 
-class TestSplitClusterToFit:
-    """#192: a cluster that does not fit is SPLIT, never truncated."""
+class _Neighbours:
+    """VectorStore double: each node id maps to its matches, most similar first."""
 
-    @staticmethod
-    def _node(nid: str, chars: int) -> dict:
-        return {"id": nid, "title": "t", "content": "x" * chars, "space": None}
+    def __init__(self, graph):
+        self.graph = graph
 
-    def test_cluster_that_fits_is_returned_whole(self):
-        cluster = [self._node("a", 100), self._node("b", 100)]
-        assert consolidator._split_cluster_to_fit(cluster, 10_000) == [cluster]
+    def get(self, nid):
+        return nid
 
-    def test_oversized_cluster_is_split_preserving_order(self):
-        cluster = [self._node(x, 400) for x in ("a", "b", "c", "d")]
-        parts = consolidator._split_cluster_to_fit(cluster, 900)
+    def search(self, nid, limit):
+        return [{"id": m, "similarity": 0.9} for m in self.graph.get(nid, [])]
 
-        assert [[n["id"] for n in p] for p in parts] == [["a", "b"], ["c", "d"]]
-        flat = [n["id"] for p in parts for n in p]
-        assert flat == ["a", "b", "c", "d"]        # order preserved
-        assert len(flat) == len(set(flat))          # no duplicates
 
-    def test_a_cluster_landing_exactly_on_the_budget_stays_whole(self):
-        """The boundary is inclusive: a cluster that fills the budget exactly is ONE call.
+@pytest.fixture
+def linked(engine, monkeypatch):
+    """Working memories s, a, b, c inserted in that order, linked by an explicit graph."""
 
-        The budget comes from ``_item_chars`` rather than a magic number so it cannot rot when
-        the item rendering changes. Splitting here would cost a second LLM call and, worse, cut
-        apart sources that do fit together.
-        """
-        cluster = [self._node("a", 400), self._node("b", 400)]
-        exact = sum(consolidator._item_chars(n) for n in cluster)
+    def build(contents: dict[str, str], graph: dict[str, list[str]]) -> dict[str, str]:
+        ids = {}
+        for name, content in contents.items():
+            ids[name], _ = engine.remember(
+                CreateNodeRequest(content=content, type=NodeType.fact, title=name, space="p")
+            )
+        store = _Neighbours({ids[k]: [ids[m] for m in v] for k, v in graph.items()})
+        monkeypatch.setattr("ormah.embeddings.vector_store.VectorStore", lambda db: store)
+        return ids
 
-        parts = consolidator._split_cluster_to_fit(cluster, exact)
-        assert [[n["id"] for n in p] for p in parts] == [["a", "b"]]
+    return build
 
-        # one char short is the other side of the same boundary
-        parts = consolidator._split_cluster_to_fit(cluster, exact - 1)
-        assert [[n["id"] for n in p] for p in parts] == [["a"], ["b"]]
 
-    def test_node_larger_than_the_whole_budget_is_dropped_with_a_warning(self, caplog):
-        cluster = [self._node("small", 100), self._node("huge", 5_000), self._node("s2", 100)]
+def _found(engine, ids, **kwargs):
+    names = {nid: name for name, nid in ids.items()}
+    clusters = consolidator._find_consolidation_clusters(engine, **kwargs)
+    return [[names[n["id"]] for n in c] for c in clusters]
+
+
+class TestFinderBudget:
+    """#192: a source that does not fit is left out whole, never truncated."""
+
+    STAR = {"s": ["a", "b", "c"], "a": ["s"], "b": ["s"], "c": ["s"]}
+
+    def test_matches_left_out_are_not_grouped_with_each_other(self, engine, linked):
+        """b and c are each similar to the seed only, so [b, c] must never be emitted."""
+        ids = linked({n: n * 400 for n in "sabc"}, self.STAR)
+        assert _found(engine, ids, max_bytes=900) == [["s", "a"]]
+
+    def test_matches_left_out_can_cluster_around_their_own_seed(self, engine, linked):
+        ids = linked({n: n * 400 for n in "sabc"}, {**self.STAR, "b": ["s", "c"]})
+        assert _found(engine, ids, max_bytes=900) == [["s", "a"], ["b", "c"]]
+
+    def test_oversized_seed_does_not_claim_its_matches(self, engine, linked, caplog):
+        ids = linked(
+            {"s": "s" * 5_000, "a": "a" * 100, "b": "b" * 100},
+            {"s": ["a", "b"], "a": ["s", "b"], "b": ["s", "a"]},
+        )
         with caplog.at_level("WARNING"):
-            parts = consolidator._split_cluster_to_fit(cluster, 1_000)
+            assert _found(engine, ids, max_bytes=1_000) == [["a", "b"]]
+        assert ids["s"] in caplog.text
 
-        assert [[n["id"] for n in p] for p in parts] == [["small", "s2"]]
-        assert "huge" in caplog.text
+    def test_seed_that_fits_only_alone_does_not_claim_its_matches(self, engine, linked):
+        ids = linked(
+            {"s": "s" * 900, "a": "a" * 200, "b": "b" * 200},
+            {"s": ["a", "b"], "a": ["s", "b"], "b": ["s", "a"]},
+        )
+        assert _found(engine, ids, max_bytes=1_000) == [["a", "b"]]
 
-    def test_split_does_not_mutate_source_content(self):
-        """The splitter hands back the input dicts untouched.
+    def test_cluster_exactly_on_the_budget_stays_whole(self, engine, linked):
+        ids = linked({"s": "s" * 100, "a": "a" * 100}, {"s": ["a"], "a": ["s"]})
+        exact = len("- [s]: ") + 100 + len("\n") + len("- [a]: ") + 100
+        assert _found(engine, ids, max_bytes=exact) == [["s", "a"]]
+        assert _found(engine, ids, max_bytes=exact - 1) == []
 
-        This guards the SPLITTER only -- it returns the dicts by reference, so it cannot catch
-        truncation in the renderer. That is what test_full_source_content_reaches_the_prompt is
-        for.
-        """
-        cluster = [self._node("a", 400), self._node("b", 400)]
-        parts = consolidator._split_cluster_to_fit(cluster, 500)
-        for part in parts:
-            for node in part:
-                assert len(node["content"]) == 400
-
-    def test_exhausted_budget_returns_nothing_and_warns(self, caplog):
-        with caplog.at_level("WARNING"):
-            assert consolidator._split_cluster_to_fit([self._node("a", 10)], 0) == []
-        assert "budget" in caplog.text.lower()
+    def test_budget_counts_utf8_bytes_not_characters(self, engine, linked):
+        ids = linked({"s": "\U0001f98a" * 100, "a": "a" * 100}, {"s": ["a"], "a": ["s"]})
+        assert _found(engine, ids, max_bytes=400) == []
+        assert _found(engine, ids, max_bytes=600) == [["s", "a"]]
 
 
 def test_prompt_overhead_is_computed_from_the_template():
-    overhead = consolidator._prompt_overhead_chars()
-    assert overhead == len(consolidator._CONSOLIDATE_PROMPT.format(items_text=""))
+    overhead = consolidator._prompt_overhead_bytes()
+    assert overhead == len(consolidator._CONSOLIDATE_PROMPT.format(items_text="").encode())
     assert 1_000 < overhead < 10_000  # sanity: the template is real prose, not a stub
 
 
-def test_prompt_items_are_rendered_by_the_same_function_the_split_budgets_with(monkeypatch):
-    """The split's cost model and the prompt's rendering must be one function, or the budget
+def test_prompt_items_are_rendered_by_the_same_function_the_budget_measures(monkeypatch):
+    """The budget's cost model and the prompt's rendering must be one function, or the budget
     silently stops matching what is actually sent (#192)."""
     engine = SimpleNamespace(settings=SimpleNamespace())
     cluster = [{"id": "n1", "title": "T", "content": "C", "space": None}]
@@ -350,210 +364,85 @@ def test_prompt_items_are_rendered_by_the_same_function_the_split_budgets_with(m
     consolidator._consolidate_cluster(engine, cluster)
 
     assert "SENTINEL-RENDER-n1" in captured["prompt"], (
-        "the prompt does not go through _render_item — the split budgets against a different "
+        "the prompt does not go through _render_item — the budget measures a different "
         "rendering than the one actually sent"
     )
 
 
-class TestRunConsolidationSplits:
-    """#192: run_consolidation splits oversized clusters and caps LLM calls, not discovery."""
+def test_exhausted_budget_warns_and_calls_no_llm(monkeypatch, consolidation_engine, caplog):
+    engine, _ids = consolidation_engine
+    engine.settings.llm_provider = "ollama"
+    engine.settings.consolidation_max_prompt_chars = 4_000
+    monkeypatch.setattr(consolidator, "_prompt_overhead_bytes", lambda: 4_000)
+    called = []
+    monkeypatch.setattr(
+        consolidator, "_consolidate_cluster", lambda eng, cluster: called.append(cluster)
+    )
 
-    @pytest.fixture(autouse=True)
-    def _fixed_overhead(self, monkeypatch):
-        """Pin the template overhead so these tests measure the SPLIT, not the prompt's prose.
-
-        With the real overhead the budgets below sit ~146 chars from their breaking point: an
-        unrelated edit to the prompt text would fail this class and point at the wrong code.
-        """
-        monkeypatch.setattr(consolidator, "_prompt_overhead_chars", lambda: 2_400)
-
-    @staticmethod
-    def _fat(nid: str, chars: int) -> dict:
-        return {"id": nid, "title": "t", "content": "x" * chars, "space": None}
-
-    def test_oversized_cluster_becomes_two_consolidations(self, monkeypatch, engine):
-        engine.settings.llm_provider = "ollama"
-        engine.settings.consolidation_max_prompt_chars = 6_000
-        cluster = [self._fat(x, 1_500) for x in ("a", "b", "c", "d")]
-        monkeypatch.setattr(
-            consolidator, "_find_consolidation_clusters", lambda eng, limit: [cluster]
-        )
-        seen = []
-        monkeypatch.setattr(
-            consolidator, "_consolidate_cluster", lambda eng, sub: seen.append(sub)
-        )
-
+    with caplog.at_level("WARNING"):
         consolidator.run_consolidation(engine)
 
-        assert [[n["id"] for n in sub] for sub in seen] == [["a", "b"], ["c", "d"]]
-
-    def test_oversized_node_is_never_sent_to_the_llm(self, monkeypatch, engine):
-        engine.settings.llm_provider = "ollama"
-        engine.settings.consolidation_max_prompt_chars = 6_000
-        cluster = [self._fat("a", 800), self._fat("huge", 20_000), self._fat("b", 800)]
-        monkeypatch.setattr(
-            consolidator, "_find_consolidation_clusters", lambda eng, limit: [cluster]
-        )
-        seen = []
-        monkeypatch.setattr(
-            consolidator, "_consolidate_cluster", lambda eng, sub: seen.append(sub)
-        )
-
-        consolidator.run_consolidation(engine)
-
-        assert [[n["id"] for n in sub] for sub in seen] == [["a", "b"]]
-
-    def test_short_subcluster_is_dropped(self, monkeypatch, engine):
-        engine.settings.llm_provider = "ollama"
-        engine.settings.consolidation_max_prompt_chars = 6_000
-        # a+b fill the budget; c lands alone in its sub-cluster with nothing to merge with
-        cluster = [self._fat("a", 1_700), self._fat("b", 1_700), self._fat("c", 1_700)]
-        monkeypatch.setattr(
-            consolidator, "_find_consolidation_clusters", lambda eng, limit: [cluster]
-        )
-        seen = []
-        monkeypatch.setattr(
-            consolidator, "_consolidate_cluster", lambda eng, sub: seen.append(sub)
-        )
-
-        consolidator.run_consolidation(engine)
-
-        assert [[n["id"] for n in sub] for sub in seen] == [["a", "b"]]
-
-    def test_cap_counts_subclusters_not_raw_clusters(self, monkeypatch, engine):
-        engine.settings.llm_provider = "ollama"
-        engine.settings.consolidation_max_prompt_chars = 6_000
-        engine.settings.consolidation_max_clusters_per_run = 2
-        clusters = [
-            [self._fat(f"c{i}n{j}", 1_500) for j in range(4)] for i in range(3)
-        ]  # 3 raw clusters -> 6 sub-clusters of 2
-        monkeypatch.setattr(
-            consolidator, "_find_consolidation_clusters", lambda eng, limit: clusters
-        )
-        calls = {"n": 0}
-
-        def spy(eng, sub):
-            calls["n"] += 1
-
-        monkeypatch.setattr(consolidator, "_consolidate_cluster", spy)
-
-        consolidator.run_consolidation(engine)
-
-        assert calls["n"] == 2, "the cap must bound LLM calls, not discovery"
-
-    def test_exhausted_budget_warns_once_not_once_per_cluster(self, monkeypatch, engine, caplog):
-        engine.settings.llm_provider = "ollama"
-        engine.settings.consolidation_max_prompt_chars = 4_000
-        monkeypatch.setattr(consolidator, "_prompt_overhead_chars", lambda: 4_000)
-        monkeypatch.setattr(
-            consolidator,
-            "_find_consolidation_clusters",
-            lambda eng, limit: [[self._fat("a", 10), self._fat("b", 10)] for _ in range(3)],
-        )
-        called = []
-        monkeypatch.setattr(
-            consolidator, "_consolidate_cluster", lambda eng, sub: called.append(sub)
-        )
-
-        with caplog.at_level("WARNING"):
-            consolidator.run_consolidation(engine)
-
-        assert called == []
-        budget_warnings = [
-            r for r in caplog.records
-            if r.levelname == "WARNING" and "budget" in r.getMessage().lower()
-        ]
-        assert len(budget_warnings) == 1, (
-            f"one warning per run, got {len(budget_warnings)}: "
-            f"{[r.getMessage() for r in budget_warnings]}"
-        )
+    assert called == []
+    assert "prompt budget" in caplog.text
 
 
-def test_split_produces_two_real_consolidations_and_demotes_every_source(
-    monkeypatch, consolidation_engine
-):
-    """#192 end-to-end: an oversized cluster yields TWO consolidated nodes, and all four
-    sources end up archival — none is left half-processed.
+def _tier(engine, nid):
+    return engine.db.conn.execute("SELECT tier FROM nodes WHERE id = ?", (nid,)).fetchone()["tier"]
 
-    The count goes through the ``consolidated`` tag rather than the ``derived_from`` edges:
-    ``_apply_consolidation`` does create those edges, but ``update_node(tier=archival)`` on the
-    very next line re-indexes the source and ``IndexBuilder._remove_node`` deletes every row with
-    ``source_id = ? OR target_id = ?``, so an inbound ``derived_from`` never survives the demotion
-    that follows it. That is a pre-existing defect in a path this PR does not touch; counting
-    edges here would measure it instead of the split.
-    """
-    engine, ids = consolidation_engine
+
+def test_run_archives_only_the_sources_the_model_read(monkeypatch, engine, linked):
+    """End to end: what does not fit next to the seed stays working, and every prompt is
+    within the configured budget."""
     engine.settings.llm_provider = "ollama"
     engine.settings.consolidation_max_prompt_chars = 6_000
-    cluster = [
-        {"id": nid, "title": f"src {i}", "content": "x" * 1_500, "space": "testproject"}
-        for i, nid in enumerate(ids)
-    ]
-    monkeypatch.setattr(
-        consolidator, "_find_consolidation_clusters", lambda eng, limit: [cluster]
-    )
-    monkeypatch.setattr(
-        "ormah.background.llm_client.llm_generate",
-        lambda settings, prompt, json_mode=True, **kw: json.dumps(
-            {"title": "merged", "summary": "merged body", "type": "fact"}
-        ),
-    )
+    ids = linked({n: n * 1_500 for n in "sabc"}, TestFinderBudget.STAR)
+    prompts = []
+
+    def spy(settings, prompt, json_mode=True, **kwargs):
+        prompts.append(prompt)
+        return json.dumps({"title": "merged", "summary": "merged body", "type": "fact"})
+
+    monkeypatch.setattr("ormah.background.llm_client.llm_generate", spy)
 
     consolidator.run_consolidation(engine)
 
-    tiers = {
-        nid: engine.db.conn.execute(
-            "SELECT tier FROM nodes WHERE id = ?", (nid,)
-        ).fetchone()["tier"]
-        for nid in ids
+    assert {n: _tier(engine, ids[n]) for n in "sabc"} == {
+        "s": "archival", "a": "archival", "b": "working", "c": "working",
     }
-    assert set(tiers.values()) == {"archival"}, tiers
-    created = engine.db.conn.execute(
-        "SELECT COUNT(*) AS n FROM node_tags WHERE tag = 'consolidated'"
-    ).fetchone()["n"]
-    assert created == 2, "each sub-cluster must produce its own consolidated node"
+    assert len(prompts) == 1
+    assert len(prompts[0].encode()) <= 6_000
 
 
-def test_oversized_source_is_left_working_end_to_end(monkeypatch, consolidation_engine):
-    """The node the split refuses to pack must be left working while its neighbours merge.
-
-    The companion assertion is a consolidation count, not the absence of an inbound
-    ``derived_from`` edge: no such edge survives ``update_node``'s re-index (see the docstring
-    above), so asserting zero of them would pass even if the split had never run.
-    """
-    engine, ids = consolidation_engine
+@pytest.mark.parametrize("answer", [None, json.dumps({"title": "t", "summary": ""})])
+def test_a_consolidation_that_wrote_nothing_is_not_counted(
+    monkeypatch, engine, linked, caplog, answer
+):
     engine.settings.llm_provider = "ollama"
-    engine.settings.consolidation_max_prompt_chars = 6_000
-    huge, a, b = ids[0], ids[1], ids[2]
-    cluster = [
-        {"id": huge, "title": "huge", "content": "x" * 20_000, "space": "testproject"},
-        {"id": a, "title": "a", "content": "y" * 800, "space": "testproject"},
-        {"id": b, "title": "b", "content": "z" * 800, "space": "testproject"},
-    ]
+    ids = linked({"s": "one", "a": "two"}, {"s": ["a"], "a": ["s"]})
     monkeypatch.setattr(
-        consolidator, "_find_consolidation_clusters", lambda eng, limit: [cluster]
+        "ormah.background.llm_client.llm_generate", lambda *args, **kwargs: answer
     )
+
+    with caplog.at_level("INFO", logger="ormah.background.consolidator"):
+        consolidator.run_consolidation(engine)
+
+    assert "Consolidated" not in caplog.text
+    assert ids["s"] in caplog.text and ids["a"] in caplog.text
+    assert _tier(engine, ids["s"]) == _tier(engine, ids["a"]) == "working"
+
+
+def test_an_applied_consolidation_is_counted(monkeypatch, engine, linked, caplog):
+    engine.settings.llm_provider = "ollama"
+    linked({"s": "one", "a": "two"}, {"s": ["a"], "a": ["s"]})
     monkeypatch.setattr(
         "ormah.background.llm_client.llm_generate",
-        lambda settings, prompt, json_mode=True, **kw: json.dumps(
-            {"title": "merged", "summary": "merged body", "type": "fact"}
-        ),
+        lambda *args, **kwargs: json.dumps({"title": "t", "summary": "x", "type": "fact"}),
     )
 
-    consolidator.run_consolidation(engine)
+    with caplog.at_level("INFO", logger="ormah.background.consolidator"):
+        consolidator.run_consolidation(engine)
 
-    tier = engine.db.conn.execute(
-        "SELECT tier FROM nodes WHERE id = ?", (huge,)
-    ).fetchone()["tier"]
-    assert tier == "working"
-    consolidated = engine.db.conn.execute(
-        "SELECT COUNT(*) AS n FROM node_tags WHERE tag = 'consolidated'"
-    ).fetchone()["n"]
-    assert consolidated == 1, "a and b must still have been consolidated without the huge source"
-    for other in (a, b):
-        assert engine.db.conn.execute(
-            "SELECT tier FROM nodes WHERE id = ?", (other,)
-        ).fetchone()["tier"] == "archival"
+    assert "Consolidated 1 of 1 cluster(s)" in caplog.text
 
 
 def test_render_item_never_writes_the_literal_string_none():

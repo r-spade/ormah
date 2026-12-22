@@ -99,7 +99,7 @@ Consolidator is different from duplicate merge.
 
 It:
 
-1. finds clusters of similar **working-tier** nodes
+1. finds clusters of **working-tier** nodes similar to one seed node; a node that does not fit the prompt budget is left out and stays working, never truncated
 2. asks the LLM to synthesize a richer summary
 3. creates a **new** consolidated node
 4. links originals using `derived_from`

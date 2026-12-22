@@ -41,14 +41,12 @@ Return a JSON object:
 }}"""
 
 
-def _prompt_overhead_chars() -> int:
-    """Chars the template costs around the items block.
+def _prompt_overhead_bytes() -> int:
+    """UTF-8 bytes the template costs around the items block.
 
-    Computed from the template itself so it cannot go stale when the prompt is edited -- this
-    number is subtracted from the operator's budget, so a hardcoded copy that drifted would
-    silently overrun the window the consolidation route asks for.
+    Computed from the template itself so it cannot go stale when the prompt is edited.
     """
-    return len(_CONSOLIDATE_PROMPT.format(items_text=""))
+    return len(_CONSOLIDATE_PROMPT.format(items_text="").encode())
 
 
 def _render_item(node: dict) -> str:
@@ -63,66 +61,29 @@ def _render_item(node: dict) -> str:
     return f"- [{title}]: {content}"
 
 
-def _item_chars(node: dict) -> int:
-    """What one source costs in the prompt: its rendered line plus the newline that joins it."""
-    return len(_render_item(node)) + 1
+def _render_items(cluster: list[dict]) -> str:
+    """The items block exactly as the prompt carries it; the budget measures this same string."""
+    return "\n".join(_render_item(node) for node in cluster)
 
 
-def _split_cluster_to_fit(cluster: list[dict], budget_chars: int) -> list[list[dict]]:
-    """Split *cluster* into sub-clusters whose rendered items fit within *budget_chars*.
-
-    Greedy, in the order given -- which is the order ``_find_consolidation_clusters`` produces
-    (seed first, then descending similarity), so the most similar sources stay together in the
-    first sub-cluster.
-
-    A source is NEVER truncated (#192): one that does not fit the remainder opens a new
-    sub-cluster, and one larger than the whole budget is dropped entirely and left where it is.
-    Losing a consolidation is recoverable -- the node stays working and keeps being whispered.
-    Summarizing from a partial view is not, because the sources are demoted to archival the
-    moment the summary is written.
-
-    Sub-clusters shorter than ``consolidation_min_cluster_size`` are NOT filtered here; that is
-    the caller's decision, which keeps this function pure and settings-free.
-    """
-    if budget_chars <= 0:
-        logger.warning(
-            "consolidation prompt budget is %d chars after the template's own overhead; "
-            "raise ORMAH_CONSOLIDATION_MAX_PROMPT_CHARS -- nothing can be consolidated",
-            budget_chars,
-        )
-        return []
-
-    parts: list[list[dict]] = []
-    current: list[dict] = []
-    used = 0
-
-    for node in cluster:
-        cost = _item_chars(node)
-        if cost > budget_chars:
-            logger.warning(
-                "consolidation source %s costs %d chars, more than the whole prompt budget "
-                "(%d); it stays put rather than being summarized from a partial view",
-                node.get("id"), cost, budget_chars,
-            )
-            continue
-        if current and used + cost > budget_chars:
-            parts.append(current)
-            current = []
-            used = 0
-        current.append(node)
-        used += cost
-
-    if current:
-        parts.append(current)
-    return parts
+def _fits(cluster: list[dict], max_bytes: int | None) -> bool:
+    return max_bytes is None or len(_render_items(cluster).encode()) <= max_bytes
 
 
-def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
+def _find_consolidation_clusters(
+    engine, limit: int = 4, max_bytes: int | None = None
+) -> list[list[dict]]:
     """Find clusters of similar working-tier nodes for consolidation.
 
     Returns up to *limit* clusters, each a list of node dicts (max
     ``engine.settings.consolidation_max_cluster_nodes`` nodes).
     Does NOT call the LLM — pure similarity-based clustering.
+
+    With *max_bytes*, a cluster's rendered items block never exceeds that many UTF-8 bytes.
+    Sources are never truncated (#192): a match that does not fit is left out. Every cluster
+    contains its seed, because matches are only known to be similar to the seed, not to each
+    other. Only the nodes of an emitted cluster are claimed, so whatever is left out can still
+    cluster around another seed in the same run.
     """
     try:
         from ormah.embeddings.vector_store import VectorStore
@@ -156,6 +117,7 @@ def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
 
     clustered_ids: set[str] = set()
     clusters: list[list[dict]] = []
+    oversized: list[str] = []
 
     for row in rows:
         if len(clusters) >= limit:
@@ -165,13 +127,16 @@ def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
         if nid in clustered_ids:
             continue
 
+        cluster = [dict(row)]
+        if not _fits(cluster, max_bytes):
+            oversized.append(nid)
+            continue
+
         node_vec = vec_store.get(nid)
         if node_vec is None:
             continue
 
         similar = vec_store.search(node_vec, limit=20)
-        cluster = [dict(row)]
-        clustered_ids.add(nid)
 
         for match in similar:
             if len(cluster) >= max_nodes:
@@ -187,12 +152,20 @@ def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
             ).fetchone()
             if m_row is None or m_row["tier"] != "working":
                 continue
-            cluster.append(dict(m_row))
-            clustered_ids.add(mid)
+            candidate = dict(m_row)
+            if _fits([*cluster, candidate], max_bytes):
+                cluster.append(candidate)
 
         if len(cluster) >= min_size:
             clusters.append(cluster)
+            clustered_ids.update(node["id"] for node in cluster)
 
+    if oversized:
+        logger.warning(
+            "%d source(s) exceed the consolidation prompt budget (%d bytes) on their own and "
+            "stay working: %s",
+            len(oversized), max_bytes, ",".join(oversized),
+        )
     return clusters
 
 
@@ -297,78 +270,46 @@ def run_consolidation(engine) -> None:
     if not settings.llm_enabled:
         return
 
-    clusters = _find_consolidation_clusters(
-        engine, limit=settings.consolidation_max_clusters_per_run
-    )
-    if not clusters:
-        return
-
-    # A cluster whose sources do not fit the prompt is SPLIT, never truncated (#192).
-    budget = settings.consolidation_max_prompt_chars - _prompt_overhead_chars()
+    budget = settings.consolidation_max_prompt_chars - _prompt_overhead_bytes()
     if budget <= 0:
-        # Checked ONCE per run, not once per cluster: _split_cluster_to_fit would emit the same
-        # line for every one of the (up to consolidation_max_clusters_per_run) clusters, turning
-        # a single operator misconfiguration into a wall of identical WARNINGs.
         logger.warning(
-            "consolidation prompt budget is %d chars once the template's own overhead is "
+            "consolidation prompt budget is %d bytes once the template's own overhead is "
             "subtracted from ORMAH_CONSOLIDATION_MAX_PROMPT_CHARS (%d); nothing can be "
             "consolidated this run -- raise the setting",
             budget, settings.consolidation_max_prompt_chars,
         )
         return
 
-    min_size = settings.consolidation_min_cluster_size
-    queue: list[list[dict]] = []
-    dropped_nodes = 0
-
-    for cluster in clusters:
-        parts = _split_cluster_to_fit(cluster, budget)
-        kept = [p for p in parts if len(p) >= min_size]
-        dropped_nodes += len(cluster) - sum(len(p) for p in kept)
-        queue.extend(kept)
-
-    # The cap bounds LLM CALLS, not discovery. Splitting can multiply one cluster into several,
-    # and a daily job silently costing 2.5x more is not what this setting promises. The excess is
-    # simply not processed, so it is rediscovered next run.
-    capped = queue[: settings.consolidation_max_clusters_per_run]
-    if len(queue) > len(capped):
-        logger.info(
-            "consolidation queue held %d sub-cluster(s) over the per-run cap; deferring to the "
-            "next run", len(queue) - len(capped),
-        )
-    if dropped_nodes:
-        logger.info(
-            "%d source(s) left working: too large for the prompt budget, or alone in a "
-            "sub-cluster after the split", dropped_nodes,
-        )
+    clusters = _find_consolidation_clusters(
+        engine, limit=settings.consolidation_max_clusters_per_run, max_bytes=budget
+    )
 
     consolidated_count = 0
-    for sub in capped:
+    for cluster in clusters:
         try:
-            _consolidate_cluster(engine, sub)
-            consolidated_count += 1
+            if _consolidate_cluster(engine, cluster):
+                consolidated_count += 1
         except Exception as e:
             logger.warning("Failed to consolidate cluster: %s", e)
 
     if consolidated_count:
-        logger.info(
-            "Consolidated %d sub-cluster(s) from %d cluster(s)", consolidated_count, len(clusters)
-        )
+        logger.info("Consolidated %d of %d cluster(s)", consolidated_count, len(clusters))
 
 
-def _consolidate_cluster(engine, cluster: list[dict]) -> None:
-    """Consolidate a single cluster using LLM summarization."""
+def _consolidate_cluster(engine, cluster: list[dict]) -> bool:
+    """Consolidate a single cluster using LLM summarization.
+
+    Returns whether a consolidated memory was created; on False every source is unchanged.
+    """
     from ormah.background.llm_client import extract_json, llm_generate
 
     # Build prompt from FULL content, never a slice (#192). The prompt below tells the model its
     # output "becomes the PRIMARY representation of this knowledge" and that it must "preserve
     # every concrete detail" -- instructions that are meaningless about text the model was never
     # shown, and destructive here because _apply_consolidation demotes every source to archival
-    # immediately afterwards. A cluster too large for the prompt is split upstream in
-    # run_consolidation; it is never trimmed.
-    items_text = "\n".join(_render_item(node) for node in cluster)
-
-    prompt = _CONSOLIDATE_PROMPT.format(items_text=items_text)
+    # immediately afterwards. _find_consolidation_clusters keeps the cluster within the prompt
+    # budget; it is never trimmed.
+    prompt = _CONSOLIDATE_PROMPT.format(items_text=_render_items(cluster))
 
     raw = llm_generate(engine.settings, prompt, json_mode=True, route="consolidation")
     if raw is None:
@@ -382,7 +323,7 @@ def _consolidate_cluster(engine, cluster: list[dict]) -> None:
             "sources left working: %s",
             len(cluster), len(prompt), ",".join(str(n.get("id")) for n in cluster),
         )
-        return
+        return False
 
     result = json.loads(extract_json(raw))
     title = result.get("title", "Consolidated memory")
@@ -390,7 +331,11 @@ def _consolidate_cluster(engine, cluster: list[dict]) -> None:
     node_type = result.get("type", "fact")
 
     if not summary:
-        return
+        logger.warning(
+            "consolidation returned an empty summary for %d source(s); sources left working: %s",
+            len(cluster), ",".join(str(n.get("id")) for n in cluster),
+        )
+        return False
 
     node_ids = [n["id"] for n in cluster]
     new_id = _apply_consolidation(engine, node_ids, title, summary, node_type)
@@ -403,3 +348,4 @@ def _consolidate_cluster(engine, cluster: list[dict]) -> None:
         sum(len(n.get("content") or "") for n in cluster), len(summary),
         ",".join(node_ids),
     )
+    return True
