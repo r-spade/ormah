@@ -1728,6 +1728,9 @@ class MemoryEngine:
             )
 
         kept, removed = self._pick_keeper(node_a, node_b)
+        if removed.id == self.user_node_id:
+            # user_node_id and every about_self edge hang on the self node: never remove it.
+            kept, removed = removed, kept
 
         # Apply LLM-generated merged content if provided
         if merged_content is not None:
@@ -1793,7 +1796,7 @@ class MemoryEngine:
         # about_self is not unioned like the other tags: its tag and its edge follow one
         # rule. The self node itself is never labelled.
         carry_label = explicit_label = drop_kept_label = False
-        if self.user_node_id not in (kept.id, removed.id):
+        if kept.id != self.user_node_id:
             carry_label, explicit_label = self.carried_self_label(
                 [kept.id, removed.id], kept.type
             )

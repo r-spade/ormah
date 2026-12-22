@@ -435,3 +435,24 @@ def test_merging_into_the_self_node_does_not_label_it(engine):
 
     assert engine.file_store.load(removed) is None
     assert _self_label(engine, engine.user_node_id) == (False, False)
+
+
+@pytest.mark.parametrize("self_first", [True, False])
+def test_merge_keeps_the_self_node_even_when_the_other_node_ranks_higher(engine, self_first):
+    self_id = engine.user_node_id
+    other_label = _labelled(engine, "Prefers tabs.", ingested=False, node_type=NodeType.preference)
+    person = _labelled(
+        engine,
+        engine.file_store.load(self_id).content + " " + _LONG,
+        ingested=True,
+        node_type=NodeType.person,
+    )
+    assert engine.file_store.load(person).tier == engine.file_store.load(self_id).tier
+
+    engine.execute_merge(*((self_id, person) if self_first else (person, self_id)))
+
+    assert engine.file_store.load(self_id) is not None
+    assert engine.file_store.load(person) is None
+    assert _self_label(engine, other_label) == (True, True)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, other_label) == (True, True)
