@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from collections.abc import Callable
 from unittest.mock import patch
@@ -319,6 +320,41 @@ def test_space_detection(tmp_path):
 
     space = _detect_space(test_file)
     assert space == "my-project"
+
+
+def test_space_is_none_for_file_directly_in_home(tmp_path, monkeypatch):
+    home = tmp_path / "someone"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    assert _detect_space(home / "notes.md") is None
+
+
+def test_space_is_repo_name_for_file_in_git_subfolder(tmp_path):
+    docs = tmp_path / "my-project" / "docs"
+    docs.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "my-project")], check=True)
+
+    assert _detect_space(docs / "notes.md") == "my-project"
+
+
+def test_space_is_resolved_folder_name_for_symlinked_folder(tmp_path):
+    (tmp_path / "Notes").mkdir()
+    link = tmp_path / "linked"
+    link.symlink_to(tmp_path / "Notes")
+
+    assert _detect_space(link / "notes.md") == "Notes"
+
+
+def test_space_falls_back_to_folder_when_git_cannot_run(tmp_path):
+    with patch("subprocess.run", side_effect=PermissionError):
+        assert _detect_space(tmp_path / "locked-dir" / "notes.md") == "locked-dir"
+
+
+def test_space_falls_back_to_folder_when_git_prints_no_toplevel(tmp_path):
+    git_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="\n")
+    with patch("subprocess.run", return_value=git_result):
+        assert _detect_space(tmp_path / "my-notes" / "notes.md") == "my-notes"
 
 
 def test_disabled_does_nothing(engine, tmp_path):

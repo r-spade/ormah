@@ -1,6 +1,7 @@
 /**
- * Space detection — mirrors src/ormah/adapters/space_detect.py so the Pi
- * extension and the Ormah server agree on which "space" a memory belongs to.
+ * Space detection — mirrors src/ormah/adapters/space_detect.py and
+ * src/ormah/space_detect.py so the Pi extension and the Ormah server agree on
+ * which "space" a memory belongs to.
  *
  * Order: explicit override > ORMAH_SPACE env > git repo basename (from cwd) >
  * directory basename > null (home/root).

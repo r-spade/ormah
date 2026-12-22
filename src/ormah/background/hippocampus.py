@@ -6,7 +6,6 @@ import fnmatch
 import hashlib
 import json
 import logging
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, Timer
@@ -15,6 +14,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from ormah.engine.memory_engine import MemoryEngine
+from ormah.space_detect import detect_space_from_dir
 
 logger = logging.getLogger(__name__)
 
@@ -22,25 +22,8 @@ _STATE_FILENAME = ".hippocampus_state"
 
 
 def _detect_space(path: Path) -> str | None:
-    """Detect the project space from a file path.
-
-    Tries git repo basename first, falls back to parent directory name.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=str(path.parent),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            repo_root = result.stdout.strip()
-            if repo_root:
-                return Path(repo_root).name
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        pass
-    return path.parent.name or None
+    """Detect the project space of a file from its parent folder."""
+    return detect_space_from_dir(str(path.parent))
 
 
 def _file_hash(path: Path) -> str:
