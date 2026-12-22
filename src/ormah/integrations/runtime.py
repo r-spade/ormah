@@ -8,12 +8,18 @@ from pathlib import Path
 
 import httpx
 
+from ormah.config import uses_env_proxy
+
 
 def base_url() -> str:
     # Lazy import: shell hooks need not load Ormah's engine or embeddings.
     if value := os.environ.get("ORMAH_URL"):
         return value.rstrip("/")
-    return f"http://127.0.0.1:{os.environ.get('ORMAH_PORT', '8787')}"
+    if port := os.environ.get("ORMAH_PORT"):
+        return f"http://127.0.0.1:{port}"
+    from ormah.config import settings
+
+    return f"http://127.0.0.1:{settings.port}"
 
 
 def headers() -> dict[str, str]:
@@ -78,7 +84,7 @@ async def whisper(host: str, prompt: str, session: str, workspace: str | None) -
             space = await space_for(workspace)
             async with httpx.AsyncClient(
                 base_url=base_url(), headers=headers(), timeout=timeout_seconds(),
-                follow_redirects=False,
+                follow_redirects=False, trust_env=uses_env_proxy(base_url()),
             ) as client:
                 response = await client.post("/agent/whisper", json={
                     "prompt": prompt, "space": space,

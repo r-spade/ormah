@@ -15,7 +15,7 @@ from mcp.types import TextContent, Tool
 
 from ormah.adapters.space_detect import detect_space_from_cwd
 from ormah.adapters.tool_schemas import TOOLS
-from ormah.config import settings
+from ormah.config import settings, uses_env_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -204,7 +204,7 @@ async def _dispatch(
     headers: dict[str, str] | None = None,
 ) -> str:
     async with httpx.AsyncClient(
-        base_url=base_url, timeout=_timeout_for_tool(name),
+        base_url=base_url, timeout=_timeout_for_tool(name), trust_env=uses_env_proxy(base_url),
         **({"headers": headers} if headers else {}),
     ) as client:
         if name == "remember":
@@ -330,7 +330,7 @@ async def _dispatch(
             merge_result = data.get("merge_result")
             if merge_result:
                 return str(merge_result)
-            return f"Proposal {pid[:8]} {status}."
+            return f"Proposal {pid} {status}."
 
         elif name == "list_merges":
             params = {}
@@ -346,7 +346,7 @@ async def _dispatch(
             for m in merges:
                 status = "UNDONE" if m["undone_at"] else "active"
                 lines.append(
-                    f"[{status}] Kept: {m['kept_node_id'][:8]}  Removed: {m['removed_node_id'][:8]}\n"
+                    f"[{status}] Kept: {m['kept_node_id']}  Removed: {m['removed_node_id']}\n"
                     f"  Merge ID: {m['id']}\n"
                     f"  Merged at: {m['merged_at']}"
                 )
@@ -369,7 +369,7 @@ async def _dispatch(
             lines = []
             for e in entries:
                 lines.append(
-                    f"[{e['operation']}] Node: {e['node_id'][:8]}...\n"
+                    f"[{e['operation']}] Node: {e['node_id']}\n"
                     f"  ID: {e['id']}\n"
                     f"  Detail: {e.get('detail') or 'N/A'}\n"
                     f"  Performed at: {e['performed_at']}"

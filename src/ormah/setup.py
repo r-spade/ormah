@@ -1524,7 +1524,7 @@ def backfill_transcripts() -> None:
             if space:
                 params["default_space"] = space
 
-            with httpx.Client(base_url=base_url, timeout=120.0) as client:
+            with httpx.Client(base_url=base_url, timeout=120.0, trust_env=False) as client:
                 r = client.post(
                     "/ingest/conversation",
                     json={"content": result.conversation},
@@ -3178,5 +3178,7 @@ def run_setup(
     if wiring_errors:
         warn(f"Some agents could not be configured: {', '.join(wiring_errors)}")
         info("Resolve the errors above, then run 'ormah setup --update' again.")
+        if ci:
+            raise SystemExit(1)
     if not ci:
         webbrowser.open(f"http://localhost:{settings.port}")
