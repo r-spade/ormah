@@ -2465,9 +2465,15 @@ class MemoryEngine:
 
         Returns (carried, explicit). The label is explicit when a source that has it is
         not tagged auto-ingested; otherwise only the types in SELF_LABEL_TYPES carry it.
-        A source has the label by its tag or by its edge: re-indexing a node can drop
-        the incoming edge from the index.
+        A source has the label by its tag or by its edge. The edge is also read from the
+        self node's markdown: re-indexing a node drops its incoming edges from the index.
         """
+        self_node = self.file_store.load(self.user_node_id) if self.user_node_id else None
+        linked = {
+            c.target for c in (self_node.connections if self_node else ())
+            if c.edge == EdgeType.defines
+        }
+        in_markdown = [i for i in source_ids if i in linked]
         placeholders = ",".join("?" * len(source_ids))
         labelled = self.db.conn.execute(
             f"""
@@ -2481,9 +2487,10 @@ class MemoryEngine:
                     SELECT 1 FROM edges
                     WHERE source_id = ? AND target_id = n.id AND edge_type = 'defines'
                 )
+                OR n.id IN ({",".join("?" * len(in_markdown))})
             )
             """,
-            [*source_ids, self.user_node_id],
+            [*source_ids, self.user_node_id, *in_markdown],
         ).fetchall()
         explicit = any(not row["ingested"] for row in labelled)
         return explicit or (bool(labelled) and node_type in SELF_LABEL_TYPES), explicit

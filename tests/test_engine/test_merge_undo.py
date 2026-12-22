@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from ormah.models.node import CreateNodeRequest, NodeType, EdgeType, ConnectRequest
+from ormah.models.node import (
+    ConnectRequest,
+    CreateNodeRequest,
+    EdgeType,
+    NodeType,
+    UpdateNodeRequest,
+)
 
 
 def _create_node(engine, title="Test", content="Test content", node_type=NodeType.fact, **kwargs):
@@ -407,6 +413,26 @@ def test_merge_carries_tag_and_edge_together_when_the_source_has_only_one(engine
 
     engine.execute_merge(kept, removed)
 
+    assert _self_label(engine, kept) == (True, True)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, kept) == (True, True)
+
+
+@pytest.mark.parametrize("on_kept", [True, False])
+def test_merge_carries_a_self_edge_that_only_the_markdown_still_has(engine, on_kept):
+    kept = _labelled(engine, _LONG, ingested=False, about_self=False)
+    removed = _labelled(engine, "Short.", ingested=False, about_self=False)
+    linked = kept if on_kept else removed
+    engine.connect(ConnectRequest(
+        source_id=engine.user_node_id, target_id=linked, edge=EdgeType.defines
+    ))
+    engine.update_node(linked, UpdateNodeRequest(title="Edited"))
+    self_node = engine.file_store.load(engine.user_node_id)
+    assert (linked, EdgeType.defines) in {(c.target, c.edge) for c in self_node.connections}
+
+    engine.execute_merge(kept, removed)
+
+    assert engine.file_store.load(removed) is None
     assert _self_label(engine, kept) == (True, True)
     engine.builder.full_rebuild()
     assert _self_label(engine, kept) == (True, True)
