@@ -200,7 +200,7 @@ class MaintenanceManager:
     def _run_phase2(self, job_id: str, results: dict[str, Any]) -> None:
         t0 = time.monotonic()
         try:
-            # The batches this job issued; the engine rejects an item naming a node outside them.
+            # The batches this job issued; the engine rejects an item they do not hold.
             # A job without batches issued nothing, so every item is rejected.
             with self._lock:
                 job = self._job
