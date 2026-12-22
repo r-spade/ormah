@@ -514,73 +514,34 @@ def cmd_whisper_store(args):
 
 
 def cmd_whisper_setup(args):
-    """Generate Claude Code hook config for the whisper hook."""
-    import shutil
-
-    ormah_bin = shutil.which("ormah") or "ormah"
-    hooks: dict = {
-        "UserPromptSubmit": [
-            {
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": f"{ormah_bin} whisper inject",
-                        "timeout": 10,
-                    }
-                ]
-            }
-        ],
-    }
-    hooks["PreCompact"] = [
-        {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": f"{ormah_bin} whisper store",
-                    "timeout": 300,
-                    "async": True,
-                }
-            ]
-        }
-    ]
-    hooks["SessionEnd"] = [
-        {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": f"{ormah_bin} whisper store",
-                    "timeout": 300,
-                }
-            ]
-        }
-    ]
-    hook_config = {"hooks": hooks}
+    """Install the whisper hooks in a Claude Code settings file."""
+    from ormah.console import info
+    from ormah.server_manager import get_ormah_bin_path
+    from ormah.setup import (
+        _claude_code_plugin_provides_hooks,
+        _install_hooks,
+        claude_whisper_hooks,
+    )
 
     if args.glob:
         settings_path = os.path.expanduser("~/.claude/settings.json")
     else:
         settings_path = os.path.join(".claude", "settings.local.json")
 
-    # Ensure directory exists
-    os.makedirs(os.path.dirname(os.path.abspath(settings_path)), exist_ok=True)
+    # Detection can be wrong (a project can turn the plugin off), so never delete on it.
+    if not args.force and _claude_code_plugin_provides_hooks():
+        info(
+            "The Ormah plugin is enabled for your user, so nothing was changed. If it is turned off "
+            "in this project or not working, use --force to write the hooks."
+        )
+        return
 
-    # Merge with existing settings if file exists
-    existing = {}
-    if os.path.exists(settings_path):
-        try:
-            with open(settings_path) as f:
-                existing = json.load(f)
-        except (json.JSONDecodeError, ValueError):
-            pass
-
-    existing.update(hook_config)
-
-    with open(settings_path, "w") as f:
-        json.dump(existing, f, indent=2)
-        f.write("\n")
+    hooks = claude_whisper_hooks(get_ormah_bin_path())
+    if not _install_hooks(settings_path, hooks):
+        sys.exit(1)
 
     print(f"Wrote hook config to {settings_path}")
-    print(json.dumps(hook_config, indent=2))
+    print(json.dumps({"hooks": hooks}, indent=2))
 
 
 def main():
@@ -657,6 +618,7 @@ def main():
 
     wh_setup = wh_sub.add_parser("setup", help="Write Claude Code hook config to settings.json")
     wh_setup.add_argument("--global", dest="glob", action="store_true", help="Write to global ~/.claude/settings.json instead of local")
+    wh_setup.add_argument("--force", action="store_true", help="Write the hooks even when the Ormah plugin is enabled")
     wh_setup.set_defaults(func=cmd_whisper_setup)
 
     args = p.parse_args()

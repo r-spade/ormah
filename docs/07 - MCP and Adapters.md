@@ -182,6 +182,8 @@ The transcript resolver currently checks both:
 - local target: `.claude/settings.local.json`
 - global target: `~/.claude/settings.json` when `--global` is used
 
+It keeps every hook Ormah did not write, and leaves a settings file it cannot parse unchanged (exit code 1). When a user-scoped Ormah plugin is enabled, it changes nothing and says so (exit code 0). Pass `--force` to write the hooks anyway, for example in a project that turns the plugin off. A re-run replaces Ormah's own entries. It changes nothing but hooks: the MCP server, agent and slash command belong to `ormah setup`.
+
 This helper is Claude-specific. Codex hook setup is handled through `ormah setup`, which writes `~/.codex/hooks.json`.
 
 ## OpenAI Adapter

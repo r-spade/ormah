@@ -1010,6 +1010,10 @@ def main():
         "--global", dest="glob", action="store_true",
         help="Write to global ~/.claude/settings.json",
     )
+    wh_setup.add_argument(
+        "--force", action="store_true",
+        help="Write the hooks even when the Ormah plugin is enabled",
+    )
     wh_setup.set_defaults(func=cmd_whisper_setup)
 
     # eval
