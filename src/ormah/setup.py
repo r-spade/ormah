@@ -94,7 +94,7 @@ LLM_PROVIDERS = [
         "Anthropic Claude Sonnet (higher cost)",
         "litellm",
         "ANTHROPIC_API_KEY",
-        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
     ),
     ("OpenAI", "litellm", "OPENAI_API_KEY", "gpt-4.1-mini"),
     ("Google Gemini", "litellm", "GEMINI_API_KEY", "gemini/gemini-2.0-flash"),

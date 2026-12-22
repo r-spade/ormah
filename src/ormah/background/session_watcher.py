@@ -300,7 +300,7 @@ def _llm_judge_whisper_usage(
         json_mode=True,
         response_format=_llm_feedback_judge_response_format(),
         temperature=0,
-        max_tokens=512,
+        max_tokens=1536,
     )
     if raw is None:
         logger.info("LLM feedback judge schema call failed; falling back to JSON object mode")
@@ -309,7 +309,7 @@ def _llm_judge_whisper_usage(
             prompt,
             json_mode=True,
             temperature=0,
-            max_tokens=512,
+            max_tokens=1536,
         )
     if raw is None:
         return {}

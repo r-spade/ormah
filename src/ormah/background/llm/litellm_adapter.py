@@ -47,7 +47,13 @@ class LiteLLMAdapter(LLMAdapter):
             kwargs["max_tokens"] = max_tokens
 
         try:
-            response = litellm.completion(**kwargs)
+            try:
+                response = litellm.completion(**kwargs)
+            except litellm.BadRequestError:
+                # Newer models refuse any temperature but their default.
+                if kwargs.pop("temperature", None) is None:
+                    raise
+                response = litellm.completion(**kwargs)
             return response.choices[0].message.content
         except Exception as e:
             logger.warning("LiteLLM call failed: %s", e)
