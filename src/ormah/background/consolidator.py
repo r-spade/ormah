@@ -143,24 +143,28 @@ def _apply_consolidation(
     # Transfer identity edges
     if engine.user_node_id and carry_label:
         try:
-            engine.connect(ConnectRequest(
+            outcome = engine.connect(ConnectRequest(
                 source_id=engine.user_node_id,
                 target_id=new_id,
                 edge=EdgeType.defines,
                 weight=1.0,
             ))
+            if not outcome.startswith("Connected"):  # connect() returns an absent end as text
+                raise RuntimeError(f"Could not carry the about_self label: {outcome}")
+            new_node = engine.file_store.load(new_id)
+            if new_node and "about_self" not in new_node.tags:
+                new_node.tags.append("about_self")
+                new_node.touch_updated()
+                engine.file_store.save(new_node)
+                with engine.db.transaction() as tx_conn:
+                    tx_conn.execute(
+                        "INSERT OR IGNORE INTO node_tags (node_id, tag) VALUES (?, 'about_self')",
+                        (new_id,),
+                    )
         except Exception:
-            pass
-        new_node = engine.file_store.load(new_id)
-        if new_node and "about_self" not in new_node.tags:
-            new_node.tags.append("about_self")
-            new_node.touch_updated()
-            engine.file_store.save(new_node)
-            with engine.db.transaction() as tx_conn:
-                tx_conn.execute(
-                    "INSERT OR IGNORE INTO node_tags (node_id, tag) VALUES (?, 'about_self')",
-                    (new_id,),
-                )
+            # The sources are still untouched. Without the new node, a later run can retry.
+            engine.delete_node(new_id)
+            raise
 
     # Create derived_from edges, record supersession, then demote originals to archival.
     # Mark BEFORE demoting (#223): crashing between the two leaves the node working +

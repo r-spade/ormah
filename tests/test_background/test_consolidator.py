@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from ormah.config import Settings
-from ormah.models.node import CreateNodeRequest, NodeType, Tier
+from ormah.models.node import CreateNodeRequest, EdgeType, NodeType, Tier
 
 
 @pytest.fixture
@@ -308,3 +308,36 @@ def test_a_second_consolidation_still_knows_who_set_the_label(engine, ingested):
 
     second = _apply_consolidation(engine, [first, c], "Tabs", "merged body two", "fact")
     assert _self_label(engine, second) == (not ingested, not ingested)
+
+
+@pytest.mark.parametrize("failure", ["raises", "returns not found"])
+def test_a_failed_label_transfer_leaves_the_sources_ready_for_a_retry(
+    engine, monkeypatch, failure
+):
+    from ormah.background.consolidator import _apply_consolidation
+
+    a = _source(engine, "source one about ports", about_self=True)
+    b = _source(engine, "source two about ports")
+    before = {r["id"] for r in engine.db.conn.execute("SELECT id FROM nodes")}
+    real_connect = engine.connect
+
+    def fail_on_defines(req):
+        if req.edge is not EdgeType.defines:
+            return real_connect(req)
+        if failure == "raises":
+            raise RuntimeError("defines failed")
+        return f"Source node {req.source_id} not found."
+
+    with monkeypatch.context() as patch_connect:
+        patch_connect.setattr(engine, "connect", fail_on_defines)
+        with pytest.raises(RuntimeError):
+            _apply_consolidation(engine, [a, b], "Ports", "merged body", "fact")
+
+    assert {r["id"] for r in engine.db.conn.execute("SELECT id FROM nodes")} == before
+    for source_id in (a, b):
+        node = engine.file_store.load(source_id)
+        assert node.tier is Tier.working
+        assert node.superseded_by is None
+
+    new_id = _apply_consolidation(engine, [a, b], "Ports", "merged body", "fact")
+    assert _self_label(engine, new_id) == (True, True)

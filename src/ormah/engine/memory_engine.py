@@ -1792,11 +1792,20 @@ class MemoryEngine:
 
         # about_self is not unioned like the other tags: its tag and its edge follow one
         # rule. The self node itself is never labelled.
-        carry_label = explicit_label = False
+        carry_label = explicit_label = drop_kept_label = False
         if self.user_node_id not in (kept.id, removed.id):
             carry_label, explicit_label = self.carried_self_label(
                 [kept.id, removed.id], kept.type
             )
+            # Not carried means that a label already on the kept node is not valid either.
+            drop_kept_label = not carry_label
+        if drop_kept_label:
+            kept.tags = [t for t in kept.tags if t != "about_self"]
+            kept_incoming_edges = [
+                e for e in kept_incoming_edges
+                if (e["source_id"], e["edge_type"])
+                != (self.user_node_id, EdgeType.defines.value)
+            ]
 
         # Merge tags from removed into kept
         incoming_tags = set(removed.tags) - {"about_self"}
@@ -1949,6 +1958,21 @@ class MemoryEngine:
             if updated:
                 neighbor.touch_updated()
                 self.file_store.save(neighbor)
+
+        # The markdown side of the kept node's dropped label, or a rebuild restores the edge.
+        self_node = (
+            self.file_store.load(self.user_node_id)
+            if drop_kept_label and self.user_node_id else None
+        )
+        if self_node:
+            remaining = [
+                c for c in self_node.connections
+                if (c.target, c.edge) != (kept.id, EdgeType.defines)
+            ]
+            if len(remaining) != len(self_node.connections):
+                self_node.connections = remaining
+                self_node.touch_updated()
+                self.file_store.save(self_node)
 
         # The edge remap covers a removed node that had the edge. This covers a label
         # that had only the tag. connect() keeps one markdown entry per edge.

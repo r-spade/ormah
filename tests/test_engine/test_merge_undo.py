@@ -367,6 +367,20 @@ def test_merge_leaves_an_explicit_label_on_the_kept_node(engine, node_type):
     assert _self_label(engine, longer) == (True, True)
 
 
+@pytest.mark.parametrize("removed_labelled", [True, False])
+def test_merge_drops_an_invalid_label_from_the_kept_node(engine, removed_labelled):
+    kept = _labelled(engine, _LONG, ingested=True)
+    removed = _labelled(engine, "Short.", ingested=True, about_self=removed_labelled)
+    assert _self_label(engine, kept) == (True, True)
+
+    engine.execute_merge(kept, removed)
+
+    assert engine.file_store.load(removed) is None
+    assert _self_label(engine, kept) == (False, False)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, kept) == (False, False)
+
+
 def test_a_label_carried_from_an_ingested_node_stays_marked_as_ingested(engine):
     preference = _labelled(
         engine, _LONG, ingested=False, node_type=NodeType.preference, about_self=False
