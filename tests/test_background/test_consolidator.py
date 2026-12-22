@@ -431,6 +431,45 @@ def test_a_consolidation_that_wrote_nothing_is_not_counted(
     assert _tier(engine, ids["s"]) == _tier(engine, ids["a"]) == "working"
 
 
+@pytest.mark.parametrize(("model_limit", "tier"), [(None, "archival"), (4_096, "working")])
+def test_token_dense_sources_are_read_whole_or_left_working(
+    monkeypatch, engine, linked, model_limit, tier
+):
+    """Worst-case tokenizer, one token per byte, against the real adapter and window.
+
+    The prompt fits the window the route asks for. When the model's own limit is lower, Ollama
+    answers 400 because of ``truncate: false``, and no source is archived.
+    """
+    import httpx
+
+    from ormah.background import llm_client
+
+    engine.settings.llm_provider = "ollama"
+    ids = linked({"s": "0f" * 5_000, "a": "\U0001f98a" * 2_500}, {"s": ["a"], "a": ["s"]})
+    sent = []
+
+    def fake_post(url, json=None, **kwargs):
+        sent.append(json)
+        options = json["options"]
+        window = min(options["num_ctx"], model_limit or options["num_ctx"])
+        request = httpx.Request("POST", url)
+        if len(json["prompt"].encode()) + options["num_predict"] > window:
+            assert json["truncate"] is False, "Ollama would trim this prompt silently"
+            return httpx.Response(400, json={"error": "exceeds context"}, request=request)
+        answer = '{"title": "t", "summary": "x", "type": "fact"}'
+        return httpx.Response(200, json={"response": answer}, request=request)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    llm_client.reset_adapter()
+    try:
+        consolidator.run_consolidation(engine)
+    finally:
+        llm_client.reset_adapter()
+
+    assert len(sent) == 1
+    assert _tier(engine, ids["s"]) == _tier(engine, ids["a"]) == tier
+
+
 def test_an_applied_consolidation_is_counted(monkeypatch, engine, linked, caplog):
     engine.settings.llm_provider = "ollama"
     linked({"s": "one", "a": "two"}, {"s": ["a"], "a": ["s"]})
