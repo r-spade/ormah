@@ -774,7 +774,9 @@ class ContextBuilder:
         # when the gate decided on silence, silence stands — exploration must
         # never manufacture an injection from nothing.
         # CE gate: skip candidates the cross-encoder strongly rejected
-        # (ce < -8 means "definitely not relevant") to prevent noise injection.
+        # ("definitely not relevant") to prevent noise injection. The cutoff is on
+        # the rescaled score, so it means the same for every model: 4/18 is raw
+        # -8 on the default model's (-12, 6) range.
         if (not has_temporal
                 and getattr(self.engine.settings, "whisper_exploration_enabled", True)
                 and prompt_vec is not None
@@ -797,8 +799,8 @@ class ContextBuilder:
                     )
                     for candidate in sorted(gated_out, key=lambda r: r["score"], reverse=True):
                         # CE gate: don't explore candidates the CE strongly rejected
-                        ce_score = candidate.get("cross_encoder_score")
-                        if ce_score is not None and ce_score < -8.0:
+                        ce = candidate.get("ce_absolute")
+                        if ce is not None and ce < 4 / 18:
                             continue
                         nid = candidate["node"]["id"]
                         rows = affinity_map.get(nid, [])

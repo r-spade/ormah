@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ormah.embeddings.reranker import DEFAULT_MODEL, MULTILINGUAL_MODEL
 from ormah.engine.context_builder import ContextBuilder
 from ormah.index.graph import GraphIndex
 
@@ -2358,6 +2359,55 @@ class TestExplorationCEGate:
 
         assert "Noise fact" not in result
         assert "Relevant fact" in result
+
+    @pytest.mark.parametrize(
+        ("model_name", "ce_score", "explored"),
+        [
+            # Rescaled: 0.2 and 0.229, on either side of the cutoff 4/18 = 0.222.
+            (MULTILINGUAL_MODEL, -5.8, False),
+            (MULTILINGUAL_MODEL, -5.2, True),
+            # Default model: raw -8.0 is exactly the cutoff and stays explorable.
+            (DEFAULT_MODEL, -8.0, True),
+            (DEFAULT_MODEL, float(np.nextafter(np.float32(-8.0), np.float32(-9.0))), False),
+        ],
+    )
+    def test_exploration_ce_cutoff_follows_the_model(
+        self, mock_graph, model_name, ce_score, explored
+    ):
+        """The strong-rejection cutoff means the same relevance for every model."""
+        mock_engine = MagicMock()
+        mock_engine.settings = _make_settings_mock(
+            whisper_exploration_enabled=True,
+            affinity_similarity_threshold=0.70,
+        )
+        prompt_vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        mock_engine._get_hybrid_search.return_value.encoder.encode.return_value = prompt_vec
+        mock_engine._search_structured.return_value = [
+            {"node": _make_node_dict("pass-1", "Relevant fact"), "score": 0.75, "source": "hybrid"},
+            {"node": _make_node_dict("maybe-1", "Maybe useful"), "score": 0.60, "source": "hybrid"},
+        ]
+        builder = ContextBuilder(mock_graph, engine=mock_engine)
+
+        # maybe-1 blends to 0.4*rescaled + 0.6*0.60 >= 0.44: above the 0.40 floor,
+        # and it shares words with the prompt, so only the CE cutoff can skip it.
+        mock_ce = MagicMock()
+        mock_ce.rerank.return_value = [4.0, ce_score]
+
+        with patch("ormah.embeddings.reranker._get_model", return_value=mock_ce), \
+             patch("ormah.engine.context_builder.ContextBuilder._get_classifier", return_value=None), \
+             patch("ormah.engine.affinity.batch_fetch_affinity", return_value={"maybe-1": []}), \
+             patch("ormah.engine.affinity.compute_affinity_boost", return_value=0.0):
+            result = builder.build_whisper_context(
+                prompt="relevant fact or maybe useful",
+                injection_gate=0.50,
+                reranker_enabled=True,
+                reranker_model=model_name,
+                reranker_min_score=0.40,
+                reranker_blend_alpha=0.4,
+            )
+
+        assert "Relevant fact" in result
+        assert ("Maybe useful" in result) is explored
 
     def test_exploration_allows_borderline_ce(self, mock_graph):
         """Candidate with CE > -8 should still be eligible for exploration."""
