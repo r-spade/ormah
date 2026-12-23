@@ -3692,6 +3692,24 @@ class TestRemoveFastembedCache:
         assert not model_a.exists()
         assert not model_b.exists()
 
+    def test_deletes_the_multilingual_reranker(self, tmp_path, monkeypatch):
+        from fastembed.rerank.cross_encoder.custom_text_cross_encoder import (
+            CustomTextCrossEncoder,
+        )
+
+        monkeypatch.setattr(CustomTextCrossEncoder, "SUPPORTED_MODELS", [])
+        monkeypatch.setattr(
+            "ormah.config.settings.whisper_reranker_model",
+            "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
+        )
+        monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path))
+        model_dir = tmp_path / "models--cross-encoder--mmarco-mMiniLMv2-L12-H384-v1"
+        model_dir.mkdir()
+
+        _remove_fastembed_cache()
+
+        assert not model_dir.exists()
+
     def test_noop_when_cache_missing(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path / "nonexistent"))
         _remove_fastembed_cache()  # must not raise

@@ -106,7 +106,8 @@ The builder calls structured recall with:
 - temporal queries can relax the effective floor
 - reranker is enabled by default
 - reranker is **skipped for identity-only queries**
-- reranker model default: `Xenova/ms-marco-MiniLM-L-6-v2`
+- reranker model default: `Xenova/ms-marco-MiniLM-L-6-v2`, trained on English only
+- for memories and prompts in different languages, set `whisper_reranker_model` to `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`; each model has its own score range, so the thresholds below stay the same (see [06 - Embeddings System](06%20-%20Embeddings%20System.md#cross-encoder-reranker))
 
 ### 8. Affinity boost happens after reranking
 
@@ -123,9 +124,9 @@ After retrieval, reranking, and affinity boost, whisper extracts topic tokens fr
 
 This step exists because semantic retrieval can surface broadly related memories that are directionally relevant but too vague for injection. Token overlap adds one more precision pass before the final gate.
 
-### 10. Injection gate is `0.50`
+### 10. Injection gate is `0.45`
 
-The hard gate is controlled by `whisper_injection_gate`, which currently defaults to `0.50`, not `0.55`.
+The hard gate is controlled by `whisper_injection_gate`, which defaults to `0.45`.
 
 - if the best non-temporal result is below the gate: whisper returns empty
 - otherwise weak candidates below the gate are removed
@@ -213,7 +214,7 @@ Prompt: `how does the whisper eval pipeline work?`
 4. hybrid search runs with `limit=6` over `core` and `working` nodes
 5. reranker refines ordering
 6. affinity may boost nodes with matching prior feedback
-7. if the best score clears `0.50`, the top results are formatted
+7. if the best score clears `0.45`, the top results are formatted
 8. the first two results get full content; the rest are title-only
 
 Mental model: whisper is now a **precision-oriented retrieval and formatting path**, not a large context dump.

@@ -18,17 +18,27 @@ logger = logging.getLogger(__name__)
 
 _model_cache: dict[str, object] = {}
 _model_cache_lock = Lock()
+_registry_lock = Lock()
 
-# CE score range for linear rescale normalization.
-# Derived from empirical distribution: MS MARCO MiniLM scores range
-# from ~-12 (completely irrelevant) to ~+6 (perfect keyword match).
-_CE_MIN = -12.0
-_CE_MAX = 6.0
+DEFAULT_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
+MULTILINGUAL_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+
+# Raw score range of each model, mapped to [0, 1] by the linear rescale. The
+# whisper thresholds in config.py cut the rescaled score, so a range is part of a
+# model's calibration: with the wrong one, whisper injects too much or too little.
+_SCORE_RANGES: dict[str, tuple[float, float]] = {
+    # From ~-12 (completely irrelevant) to ~+6 (perfect keyword match).
+    DEFAULT_MODEL: (-12.0, 6.0),
+    # Fitted on labelled whisper events so that the same thresholds inject about
+    # as many memories per prompt as with the default model (#138).
+    MULTILINGUAL_MODEL: (-10.0, 11.0),
+}
 
 
-def _linear_rescale(ce_score: float) -> float:
+def _linear_rescale(ce_score: float, model_name: str) -> float:
     """Rescale raw CE score to [0, 1] using clamped linear interpolation."""
-    return max(0.0, min(1.0, (ce_score - _CE_MIN) / (_CE_MAX - _CE_MIN)))
+    low, high = _SCORE_RANGES.get(model_name, _SCORE_RANGES[DEFAULT_MODEL])
+    return max(0.0, min(1.0, (ce_score - low) / (high - low)))
 
 
 @local_inference
@@ -44,7 +54,7 @@ def rerank(
 
     Final score = alpha * linear_rescale(ce_score) + (1-alpha) * embedding_score
 
-    Linear rescale maps the CE score range [-12, +6] to [0, 1], preserving the
+    Linear rescale maps the model's CE score range to [0, 1], preserving the
     model's ability to both boost relevant results and suppress irrelevant ones.
 
     Args:
@@ -81,7 +91,7 @@ def rerank(
     # Linear-rescale blend with original embedding scores, filter, sort
     reranked = []
     for r, ce_score in zip(candidates, ce_scores):
-        ce_rescaled = _linear_rescale(float(ce_score))
+        ce_rescaled = _linear_rescale(float(ce_score), model_name)
         emb_score = r.get("score", 0.0)
         blended = blend_alpha * ce_rescaled + (1 - blend_alpha) * emb_score
 
@@ -101,6 +111,34 @@ def rerank(
     return reranked
 
 
+def cross_encoder_class(model_name: str):
+    """Return FastEmbed's cross-encoder class, able to resolve ``model_name``.
+
+    Every lookup in FastEmbed's model list goes through here, so the list also
+    holds the multilingual model, which FastEmbed does not ship.
+    """
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+    if model_name != MULTILINGUAL_MODEL:
+        return TextCrossEncoder
+
+    from fastembed.common.model_description import ModelSource
+
+    with _registry_lock:
+        listed = {m["model"].lower() for m in TextCrossEncoder.list_supported_models()}
+        if model_name.lower() not in listed:
+            TextCrossEncoder.add_custom_model(
+                model=model_name,
+                sources=ModelSource(hf=model_name),
+                # Runs on arm64 and x86-64 alike, so one score scale fits both.
+                model_file="onnx/model_quint8_avx2.onnx",
+                description="Multilingual MiniLM-L12-v2 re-ranking model, 8-bit.",
+                license="apache-2.0",
+                size_in_gb=0.12,
+            )
+    return TextCrossEncoder
+
+
 @local_inference
 def _get_model(model_name: str):
     if model_name in _model_cache:
@@ -109,14 +147,19 @@ def _get_model(model_name: str):
     with _model_cache_lock:
         if model_name in _model_cache:
             return _model_cache[model_name]
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
-
-        model = TextCrossEncoder(
+        model = cross_encoder_class(model_name)(
             model_name,
             cache_dir=str(get_fastembed_cache_dir()),
             # FastEmbed accepts this top-level option; session_options= is ignored.
             enable_cpu_mem_arena=False,
         )
+        if model_name not in _SCORE_RANGES:
+            logger.warning(
+                "Reranker %s has no calibrated score range; using the range of %s. "
+                "The whisper thresholds may not fit its scores.",
+                model_name,
+                DEFAULT_MODEL,
+            )
         _model_cache[model_name] = model
         return model
 
@@ -128,10 +171,8 @@ def preload_model(model_name: str):
 
 def model_is_cached(model_name: str) -> bool:
     """Return True if the reranker model is already present on disk."""
-    from fastembed.rerank.cross_encoder import TextCrossEncoder
-
     return is_model_cached(
         model_name,
-        TextCrossEncoder.list_supported_models(),
+        cross_encoder_class(model_name).list_supported_models(),
         cache_dir=get_fastembed_cache_dir(),
     )

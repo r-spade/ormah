@@ -212,8 +212,12 @@ effect in this version; bounded forgetting reintroduces a consumer.
 | `whisper_intent_threshold` | `0.65` |
 | `whisper_topic_shift_enabled` | `true` |
 | `whisper_topic_shift_threshold` | `0.75` |
-| `whisper_injection_gate` | `0.50` |
+| `whisper_injection_gate` | `0.45` |
+| `whisper_no_overlap_ce_floor` | `0.45` |
+| `whisper_preference_applicability_gate` | `0.40` |
 | `whisper_exploration_enabled` | `true` |
+
+`whisper_reranker_model` also accepts `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, a multilingual model (119 MB download). The four thresholds that depend on the reranker (`whisper_reranker_min_score`, `whisper_injection_gate`, `whisper_no_overlap_ce_floor`, `whisper_preference_applicability_gate`) need no change with it: Ormah rescales each of these two models by its own score range.
 
 ## Affinity
 
