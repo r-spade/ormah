@@ -103,6 +103,19 @@ def _composite_score(embedding_sim: float, title_sim: float, token_sim: float) -
     return _W_EMBEDDING * embedding_sim + _W_TITLE * title_sim + _W_TOKEN * token_sim
 
 
+def _is_valid_verdict(result) -> bool:
+    """True when *result* has the shape the prompt asks for.
+
+    A merge deletes a node, so approving one takes a literal ``true`` and every text field.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get("is_duplicate"), bool):
+        return False
+    if not result["is_duplicate"]:
+        return True
+    texts = (result.get(key) for key in ("merged_title", "merged_content", "reason"))
+    return all(isinstance(text, str) and text.strip() for text in texts)
+
+
 def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
     """Ask LLM whether two nodes are duplicates and get merged content.
 
@@ -126,10 +139,11 @@ def _llm_check_duplicate(settings, node_row, other_row) -> dict | None:
 
     try:
         result = json.loads(extract_json(raw))
-        if "is_duplicate" not in result:
+        if not _is_valid_verdict(result):
+            logger.warning("LLM returned an invalid duplicate verdict; pair left for the next run")
             return None
         return result
-    except (json.JSONDecodeError, TypeError):
+    except json.JSONDecodeError:
         logger.warning("LLM returned invalid JSON for duplicate check")
         return None
 
@@ -319,9 +333,9 @@ def run_duplicate_detection(engine) -> None:
                 # --- LLM confirmation (mandatory) ---
                 llm_result = _llm_check_duplicate(settings, node, other)
                 if llm_result is None:
-                    # LLM unavailable for this pair — skip
+                    # LLM unavailable or invalid verdict — skip, the next run retries
                     continue
-                if not llm_result.get("is_duplicate"):
+                if not llm_result["is_duplicate"]:
                     logger.debug(
                         "LLM rejected duplicate for %s / %s: %s",
                         node["id"][:8], match["id"][:8],
@@ -330,9 +344,9 @@ def run_duplicate_detection(engine) -> None:
                     continue
 
                 # Extract LLM-generated merge content
-                merged_content = llm_result.get("merged_content")
-                merged_title = llm_result.get("merged_title")
-                reason = llm_result.get("reason", "LLM confirmed duplicate")
+                merged_content = llm_result["merged_content"]
+                merged_title = llm_result["merged_title"]
+                reason = llm_result["reason"]
                 reason += f" (score={score:.3f}, embed={embedding_sim:.2f}, title={title_sim:.2f}, token={token_sim:.2f})"
 
                 # Auto-merge for high-confidence duplicates
@@ -360,13 +374,11 @@ def run_duplicate_detection(engine) -> None:
                 if existing:
                     continue
 
-                # Build proposed_action — include merged content preview when available
-                proposed_action = f"Merge two {node['type']} memories into one"
-                if merged_content is not None:
-                    proposed_action += (
-                        f"\n\nMerged content preview:\n---\n"
-                        f"{merged_title or ''}\n{merged_content}\n---"
-                    )
+                proposed_action = (
+                    f"Merge two {node['type']} memories into one"
+                    f"\n\nMerged content preview:\n---\n"
+                    f"{merged_title}\n{merged_content}\n---"
+                )
 
                 proposal_id = str(uuid.uuid4())
                 with engine.db.transaction() as conn:
