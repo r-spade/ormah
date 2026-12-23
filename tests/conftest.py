@@ -8,19 +8,24 @@ from pathlib import Path
 
 import pytest
 
+from tests import REAL_HOME, SANDBOX_HOME
+
+# Before the ormah imports: their module constants resolve HOME once, at import. Here and not in
+# the package init, because spawned children import that init and must keep the HOME they inherit.
+os.environ["HOME"] = SANDBOX_HOME
+
 from ormah.config import Settings
 from ormah.engine.memory_engine import MemoryEngine
 from ormah.index.db import Database
 from ormah.store.file_store import FileStore
 
 
-_REAL_HOME = Path.home()
 _REAL_ORMAH_PATHS = (
-    _REAL_HOME / ".local" / "bin" / "ormah",
-    _REAL_HOME / ".local" / "share" / "uv" / "tools" / "ormah",
-    _REAL_HOME / ".local" / "share" / "ormah",
-    _REAL_HOME / ".cache" / "ormah",
-    _REAL_HOME / ".config" / "ormah",
+    REAL_HOME / ".local" / "bin" / "ormah",
+    REAL_HOME / ".local" / "share" / "uv" / "tools" / "ormah",
+    REAL_HOME / ".local" / "share" / "ormah",
+    REAL_HOME / ".cache" / "ormah",
+    REAL_HOME / ".config" / "ormah",
 )
 
 
@@ -70,6 +75,14 @@ def prevent_tests_mutating_real_ormah_install(monkeypatch):
 
     monkeypatch.setattr(Path, "unlink", guarded_unlink)
     monkeypatch.setattr(shutil, "rmtree", guarded_rmtree)
+
+
+@pytest.fixture(autouse=True)
+def isolate_home(monkeypatch, tmp_path_factory):
+    """Give every test its own empty HOME, so none can write the developer's ``~/.claude``."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    # The claude CLI, which setup code runs, prefers this over HOME.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
 @pytest.fixture(autouse=True)
