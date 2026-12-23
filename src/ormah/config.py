@@ -191,7 +191,7 @@ class Settings(BaseSettings):
     #     ~1.0 regardless of absolute quality. Absolute thresholds on it are
     #     meaningless across queries; use it only to order candidates.
     #   ABSOLUTE (gating): `ce_absolute` (cross-encoder score linearly
-    #     rescaled from [-12, +6] to [0, 1]) and `raw_cosine` (pre-penalty
+    #     rescaled from the model's own range to [0, 1]) and `raw_cosine` (pre-penalty
     #     vector similarity). Safe to compare against fixed thresholds.
 
     # Whisper (involuntary recall)
@@ -213,6 +213,8 @@ class Settings(BaseSettings):
 
     # Whisper reranking (cross-encoder with linear-rescale blended scoring)
     whisper_reranker_enabled: bool = True
+    # Multilingual option: cross-encoder/mmarco-mMiniLMv2-L12-H384-v1. The score
+    # range in embeddings/reranker.py fits each model to the thresholds below.
     whisper_reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     # Post-affinity-boost floor on the RANK-RELATIVE blended score; defines
     # which candidates enter whisper_log and the exploration pool.
@@ -233,7 +235,7 @@ class Settings(BaseSettings):
 
     # Whisper injection gate — cuts the ABSOLUTE gate score (ce_absolute
     # when the reranker ran, raw_cosine otherwise, plus any affinity delta).
-    # 0.45 on the ce_absolute scale ≙ raw cross-encoder score −3.9: real
+    # 0.45 on the ce_absolute scale ≙ raw score −3.9 of the default model: real
     # paraphrase matches land around raw −3 (≈0.49) while true noise sits
     # below raw −5 (≤0.39); tuned against eval/whisper (gate sweep, 2026-07).
     whisper_injection_gate: float = 0.45

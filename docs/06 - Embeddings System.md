@@ -274,18 +274,28 @@ flowchart LR
     end
 ```
 
-**Model**: `cross-encoder/ms-marco-MiniLM-L-6-v2`
+**Models** (`whisper_reranker_model`):
+
+| Model | Languages | Score range | Model file |
+|---|---|---|---|
+| `Xenova/ms-marco-MiniLM-L-6-v2` (default) | English | [-12, +6] | `onnx/model.onnx` |
+| `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` | Multilingual, Portuguese included | [-10, +11] | `onnx/model_quint8_avx2.onnx` (119 MB) |
+
 - Input: (query, document) pairs
-- Output: raw score in [-12, +6] range
-- Positive = relevant, negative = irrelevant
+- Output: a raw score; higher is more relevant
+
+FastEmbed does not list the multilingual model. `cross_encoder_class()` registers it, and preload, the cache check and uninstall all go through that function. The same 8-bit file runs on arm64 and x86-64: on 40 test pairs the raw scores differed by about 0.3 on average (x86-64 under emulation).
 
 ### Linear Rescale
 
 ```python
-def _linear_rescale(ce_score: float) -> float:
-    """Maps [-12, +6] → [0, 1] linearly"""
-    return max(0.0, min(1.0, (ce_score - (-12)) / (6 - (-12))))
+def _linear_rescale(ce_score: float, model_name: str) -> float:
+    """Maps the model's score range → [0, 1] linearly"""
+    low, high = _SCORE_RANGES.get(model_name, _SCORE_RANGES[DEFAULT_MODEL])
+    return max(0.0, min(1.0, (ce_score - low) / (high - low)))
 ```
+
+The whisper thresholds cut the rescaled score, so the range is what calibrates a model to them: changing the model changes the range, and the thresholds stay as they are. The multilingual range was fitted on labelled whisper events so that whisper injects about as many memories per prompt as with the default model. Any other FastEmbed reranker still loads, with a warning: it has no calibrated range and uses the default one.
 
 Linear rescale (not sigmoid) is used because it preserves the cross-encoder's ability to **strongly suppress** irrelevant results. Sigmoid would flatten the extremes, reducing discrimination.
 

@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from ormah.embeddings import reranker
 from ormah.embeddings.reranker import rerank
 
 
@@ -596,3 +597,84 @@ class TestBlendedScoreBoundary:
             results = rerank("q", candidates, "model", min_score=0.6)
 
         assert len(results) == 0
+
+
+# ---------------------------------------------------------------------------
+# Multilingual model, absent from fastembed's own list
+# ---------------------------------------------------------------------------
+
+MULTILINGUAL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+MULTILINGUAL_CACHE_DIR = "models--cross-encoder--mmarco-mMiniLMv2-L12-H384-v1"
+
+
+class TestMultilingualModel:
+    @pytest.fixture(autouse=True)
+    def isolated_registry(self, monkeypatch, tmp_path):
+        from fastembed.rerank.cross_encoder.custom_text_cross_encoder import (
+            CustomTextCrossEncoder,
+        )
+
+        monkeypatch.setattr(CustomTextCrossEncoder, "SUPPORTED_MODELS", [])
+        monkeypatch.setattr(reranker, "_model_cache", {})
+        monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path))
+
+    def test_cache_check_finds_the_model(self, tmp_path):
+        assert reranker.model_is_cached(MULTILINGUAL) is False
+        (tmp_path / MULTILINGUAL_CACHE_DIR).mkdir()
+        assert reranker.model_is_cached(MULTILINGUAL) is True
+
+    def test_preload_asks_fastembed_for_the_quantized_file(self, monkeypatch, tmp_path):
+        """Reaches fastembed's own model lookup; only the download and load are faked."""
+        from fastembed.rerank.cross_encoder.custom_text_cross_encoder import (
+            CustomTextCrossEncoder,
+        )
+
+        requested = []
+
+        def download(self, model, *args, **kwargs):
+            requested.append(model.model_file)
+            return tmp_path
+
+        monkeypatch.setattr(CustomTextCrossEncoder, "download_model", download)
+        monkeypatch.setattr(CustomTextCrossEncoder, "load_onnx_model", lambda self: None)
+
+        reranker.model_is_cached(MULTILINGUAL)  # registering twice must not raise
+        reranker.preload_model(MULTILINGUAL)
+
+        assert requested == ["onnx/model_quint8_avx2.onnx"]
+
+    def test_unknown_model_is_still_rejected(self):
+        assert reranker.model_is_cached("nobody/no-such-reranker") is False
+        with pytest.raises(ValueError, match="not supported"):
+            reranker.preload_model("nobody/no-such-reranker")
+
+    @pytest.mark.parametrize(
+        ("model_name", "ce_score", "ce_absolute"),
+        [
+            # Worked by hand: (0.5 + 10) / 21 = 0.5 and (-3.9 + 12) / 18 = 0.45.
+            (MULTILINGUAL, 0.5, 0.5),
+            ("Xenova/ms-marco-MiniLM-L-6-v2", -3.9, 0.45),
+            # 6 is the top of the default range only.
+            (MULTILINGUAL, 6.0, 0.761905),
+            ("Xenova/ms-marco-MiniLM-L-6-v2", 6.0, 1.0),
+        ],
+    )
+    def test_score_range_follows_the_model(self, model_name, ce_score, ce_absolute):
+        mock = MagicMock()
+        mock.rerank.return_value = [ce_score]
+
+        with patch("ormah.embeddings.reranker._get_model", return_value=mock):
+            results = rerank("q", [_candidate("a", "A", 0.5)], model_name, min_score=0.0)
+
+        assert results[0]["ce_absolute"] == pytest.approx(ce_absolute, abs=1e-5)
+
+    def test_warns_when_the_model_has_no_calibrated_range(self, monkeypatch, caplog):
+        monkeypatch.setattr("fastembed.rerank.cross_encoder.TextCrossEncoder", MagicMock())
+
+        reranker.preload_model("BAAI/bge-reranker-base")
+        reranker.preload_model("Xenova/ms-marco-MiniLM-L-6-v2")
+        reranker.preload_model(MULTILINGUAL)
+
+        warned = [r.getMessage() for r in caplog.records if "score range" in r.getMessage()]
+        assert len(warned) == 1
+        assert "BAAI/bge-reranker-base" in warned[0]

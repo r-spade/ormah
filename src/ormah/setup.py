@@ -1846,8 +1846,8 @@ def _remove_fastembed_cache() -> None:
         pass
 
     try:
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
-        for m in TextCrossEncoder.list_supported_models():
+        from ormah.embeddings.reranker import cross_encoder_class
+        for m in cross_encoder_class(_settings.whisper_reranker_model).list_supported_models():
             if m.get("model") == _settings.whisper_reranker_model:
                 dir_name = get_model_cache_dirname(_settings.whisper_reranker_model, [m])
                 if dir_name:
