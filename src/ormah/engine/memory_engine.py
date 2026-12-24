@@ -553,7 +553,8 @@ class MemoryEngine:
                 return False
 
             logger.info("Whisper reranker found on disk after startup; loading...")
-            preload_model(model_name)
+            # The files can vanish after the check above, so the load stays off the network too.
+            preload_model(model_name, local_files_only=True)
             self._whisper_reranker_available = True
             logger.info("Whisper reranker ready.")
             return True

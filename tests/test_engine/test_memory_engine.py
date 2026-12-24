@@ -464,7 +464,9 @@ def test_get_whisper_context_loads_reranker_if_cached_after_startup(engine):
 
     assert result == "reranked"
     assert engine._whisper_reranker_available is True
-    preload_model.assert_called_once_with(engine.settings.whisper_reranker_model)
+    preload_model.assert_called_once_with(
+        engine.settings.whisper_reranker_model, local_files_only=True
+    )
     assert build.call_args.kwargs["reranker_enabled"] is True
     assert build.call_args.kwargs["injection_gate"] == engine.settings.whisper_injection_gate
 

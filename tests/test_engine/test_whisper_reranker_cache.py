@@ -6,6 +6,7 @@ Hugging Face calls, the retry sleep and the ONNX load are faked.
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -152,6 +153,35 @@ def test_whisper_with_incomplete_cache_stays_off_the_network(hub, start_engine, 
 
     assert hub.online_attempts == 0
     assert hub.sleeps == []
+
+
+@pytest.mark.parametrize("reachable", [False, True], ids=["offline", "online"])
+def test_whisper_stays_off_the_network_when_the_cache_vanishes_before_the_load(
+    hub, start_engine, reachable
+):
+    engine = start_engine()
+    hub.write_snapshot(REPO_FILES)
+    hub.reachable = reachable
+    hub.forget_calls()
+    real_check = reranker.model_is_cached
+    found = []
+
+    def check_then_lose_the_cache(model_name):
+        found.append(real_check(model_name))
+        shutil.rmtree(hub.model_dir)
+        return found[-1]
+
+    with patch.object(reranker, "model_is_cached", check_then_lose_the_cache):
+        used = whisper(engine)
+
+    assert found == [True]
+    assert used["reranker_enabled"] is False
+    assert hub.online_attempts == 0
+    assert hub.sleeps == []
+
+    hub.write_snapshot(REPO_FILES)
+    assert whisper(engine)["reranker_enabled"] is True
+    assert hub.online_attempts == 0
 
 
 def test_whisper_loads_the_reranker_that_setup_completed_after_startup(

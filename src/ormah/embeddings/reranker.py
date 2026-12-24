@@ -102,7 +102,7 @@ def rerank(
 
 
 @local_inference
-def _get_model(model_name: str):
+def _get_model(model_name: str, *, local_files_only: bool = False):
     if model_name in _model_cache:
         return _model_cache[model_name]
     # Construction only: concurrent inference uses the shared immutable model.
@@ -116,14 +116,18 @@ def _get_model(model_name: str):
             cache_dir=str(get_fastembed_cache_dir()),
             # FastEmbed accepts this top-level option; session_options= is ignored.
             enable_cpu_mem_arena=False,
+            local_files_only=local_files_only,
         )
         _model_cache[model_name] = model
         return model
 
 
-def preload_model(model_name: str):
-    """Load the configured reranker model into the in-process cache."""
-    return _get_model(model_name)
+def preload_model(model_name: str, *, local_files_only: bool = False):
+    """Load the configured reranker model into the in-process cache.
+
+    Downloads a missing or incomplete model, unless ``local_files_only`` is set.
+    """
+    return _get_model(model_name, local_files_only=local_files_only)
 
 
 def model_is_cached(model_name: str) -> bool:
