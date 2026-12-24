@@ -127,11 +127,23 @@ def preload_model(model_name: str):
 
 
 def model_is_cached(model_name: str) -> bool:
-    """Return True if the reranker model is already present on disk."""
+    """Return True if FastEmbed finds the reranker model on disk, so loading it won't download.
+
+    Never uses the network. An interrupted download leaves a model directory that
+    exists but is incomplete, so the directory alone is not enough.
+    """
     from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-    return is_model_cached(
-        model_name,
-        TextCrossEncoder.list_supported_models(),
-        cache_dir=get_fastembed_cache_dir(),
-    )
+    cache_dir = get_fastembed_cache_dir()
+    if not is_model_cached(
+        model_name, TextCrossEncoder.list_supported_models(), cache_dir=cache_dir
+    ):
+        return False
+    try:
+        # lazy_load: find the files as a real load does, without the ONNX session.
+        TextCrossEncoder(
+            model_name, cache_dir=str(cache_dir), lazy_load=True, local_files_only=True
+        )
+    except ValueError:
+        return False
+    return True

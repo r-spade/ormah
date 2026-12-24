@@ -537,7 +537,8 @@ class MemoryEngine:
         The desktop app starts the server before the user clicks "Connect".
         That setup path can download the reranker after startup, so a one-time
         startup check is not enough. This method never downloads: it only
-        notices an already-cached model and loads it into the process cache.
+        notices a completely cached model and loads it into the process cache.
+        Startup and setup are what repair an incomplete cache.
         """
         if not self.settings.whisper_reranker_enabled:
             return False
