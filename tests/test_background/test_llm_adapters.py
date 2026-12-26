@@ -128,6 +128,40 @@ def test_litellm_adapter_failure():
     assert result is None
 
 
+class _BadRequestError(Exception):
+    """Stands in for litellm.BadRequestError, the base of UnsupportedParamsError."""
+
+
+def test_litellm_adapter_retries_without_a_temperature_the_model_refuses():
+    adapter = LiteLLMAdapter(model="claude-sonnet-5-6")
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        if "temperature" in kwargs:
+            raise _BadRequestError("only temperature=1 is supported")
+        return MagicMock(choices=[MagicMock(message=MagicMock(content='{"ok": 1}'))])
+
+    mock_litellm = MagicMock(completion=completion, BadRequestError=_BadRequestError)
+    with patch.dict(sys.modules, {"litellm": mock_litellm}):
+        result = adapter.generate("test prompt", temperature=0, max_tokens=1536)
+
+    assert result == '{"ok": 1}'
+    first, second = calls
+    assert {**second, "temperature": 0} == first
+
+
+def test_litellm_adapter_does_not_retry_a_bad_request_without_temperature():
+    adapter = LiteLLMAdapter(model="claude-sonnet-5-6")
+    completion = MagicMock(side_effect=_BadRequestError("bad schema"))
+
+    mock_litellm = MagicMock(completion=completion, BadRequestError=_BadRequestError)
+    with patch.dict(sys.modules, {"litellm": mock_litellm}):
+        assert adapter.generate("test prompt") is None
+
+    assert completion.call_count == 1
+
+
 # --- get_adapter factory ---
 
 def test_get_adapter_ollama():

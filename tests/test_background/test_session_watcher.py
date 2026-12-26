@@ -414,7 +414,7 @@ def test_llm_judge_promotes_used_verdict(engine, tmp_path):
     assert call_kwargs["response_format"]["type"] == "json_schema"
     assert call_kwargs["response_format"]["json_schema"]["name"] == "whisper_feedback_verdicts"
     assert call_kwargs["temperature"] == 0
-    assert call_kwargs["max_tokens"] == 512
+    assert call_kwargs["max_tokens"] == 1536
 
     judge_signal = engine.db.conn.execute(
         "SELECT * FROM signals WHERE whisper_log_id = ? "
@@ -473,11 +473,11 @@ def test_llm_judge_falls_back_to_json_object_mode(engine, tmp_path):
     second_kwargs = mock_llm.call_args_list[1].kwargs
     assert first_kwargs["response_format"]["type"] == "json_schema"
     assert first_kwargs["temperature"] == 0
-    assert first_kwargs["max_tokens"] == 512
+    assert first_kwargs["max_tokens"] == 1536
     assert "response_format" not in second_kwargs
     assert second_kwargs["json_mode"] is True
     assert second_kwargs["temperature"] == 0
-    assert second_kwargs["max_tokens"] == 512
+    assert second_kwargs["max_tokens"] == 1536
 
     judge_signal = engine.db.conn.execute(
         "SELECT * FROM signals WHERE whisper_log_id = ? "

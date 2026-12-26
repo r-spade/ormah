@@ -4439,3 +4439,28 @@ def test_codex_maintenance_template_requires_receipt_and_terminal_handling():
     assert "30 minutes" in instructions
     assert "discard stale analysis" in instructions
     assert "On busy" in instructions
+
+
+def test_sonnet_llm_option_pins_claude_sonnet_5_6():
+    from ormah.setup import LLM_PROVIDERS
+
+    # claude-sonnet-4-5-20250929 was retired on 2026-11-30; every request to it errors.
+    (model,) = [entry[3] for entry in LLM_PROVIDERS if "Sonnet" in entry[0]]
+    assert model == "claude-sonnet-5-6"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # Sonnet 5.x: $2 in, $10 out per MTok -> 1M in = $2.00; 150k out = $1.50.
+        ("claude-sonnet-5-6", (2.0, 1.5)),
+        ("claude-sonnet-5-5", (2.0, 1.5)),
+        ("claude-sonnet-5", (2.0, 1.5)),
+        # Older Sonnets keep the generic $3 / $15 row -> $3.00 and $2.25.
+        ("claude-sonnet-4-6", (3.0, 2.25)),
+    ],
+)
+def test_estimate_cost_prices_sonnet_generations(model, expected):
+    from ormah.setup import _estimate_cost
+
+    assert _estimate_cost(1_000_000, model) == pytest.approx(expected)
