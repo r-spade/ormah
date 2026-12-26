@@ -101,8 +101,24 @@ def rerank(
     return reranked
 
 
+def _require_tokenizer_files(model_name: str) -> None:
+    """Make FastEmbed treat a cached reranker without its tokenizer as incomplete.
+
+    FastEmbed checks only the weights and ``additional_files``. Without this it accepts
+    such a cache, so a load always fails and startup never downloads what is missing.
+    """
+    from fastembed.rerank.cross_encoder.text_cross_encoder import TextCrossEncoder
+
+    # The public list_supported_models() returns copies; this one returns the live entries.
+    for model in TextCrossEncoder._list_supported_models():
+        if model.model.lower() == model_name.lower():
+            for name in ("tokenizer.json", "tokenizer_config.json"):
+                if name not in model.additional_files:
+                    model.additional_files.append(name)
+
+
 @local_inference
-def _get_model(model_name: str):
+def _get_model(model_name: str, *, local_files_only: bool = False):
     if model_name in _model_cache:
         return _model_cache[model_name]
     # Construction only: concurrent inference uses the shared immutable model.
@@ -111,27 +127,45 @@ def _get_model(model_name: str):
             return _model_cache[model_name]
         from fastembed.rerank.cross_encoder import TextCrossEncoder
 
+        _require_tokenizer_files(model_name)
         model = TextCrossEncoder(
             model_name,
             cache_dir=str(get_fastembed_cache_dir()),
             # FastEmbed accepts this top-level option; session_options= is ignored.
             enable_cpu_mem_arena=False,
+            local_files_only=local_files_only,
         )
         _model_cache[model_name] = model
         return model
 
 
-def preload_model(model_name: str):
-    """Load the configured reranker model into the in-process cache."""
-    return _get_model(model_name)
+def preload_model(model_name: str, *, local_files_only: bool = False):
+    """Load the configured reranker model into the in-process cache.
+
+    Downloads a missing or incomplete model, unless ``local_files_only`` is set.
+    """
+    return _get_model(model_name, local_files_only=local_files_only)
 
 
 def model_is_cached(model_name: str) -> bool:
-    """Return True if the reranker model is already present on disk."""
+    """Return True if FastEmbed finds the reranker model on disk, so loading it won't download.
+
+    Never uses the network. An interrupted download leaves a model directory that
+    exists but is incomplete, so the directory alone is not enough.
+    """
     from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-    return is_model_cached(
-        model_name,
-        TextCrossEncoder.list_supported_models(),
-        cache_dir=get_fastembed_cache_dir(),
-    )
+    cache_dir = get_fastembed_cache_dir()
+    if not is_model_cached(
+        model_name, TextCrossEncoder.list_supported_models(), cache_dir=cache_dir
+    ):
+        return False
+    _require_tokenizer_files(model_name)
+    try:
+        # lazy_load: find the files as a real load does, without the ONNX session.
+        TextCrossEncoder(
+            model_name, cache_dir=str(cache_dir), lazy_load=True, local_files_only=True
+        )
+    except ValueError:
+        return False
+    return True
