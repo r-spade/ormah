@@ -223,7 +223,7 @@ In the current repo, this adapter is mostly an integration helper. It exists and
 
 ## Space Detection
 
-**Code**: `src/ormah/adapters/space_detect.py`
+**Code**: `src/ormah/adapters/space_detect.py`; the directory detection itself is in `src/ormah/space_detect.py`, shared with the hippocampus file watcher
 
 Space resolution is shared by MCP and CLI paths:
 
@@ -248,3 +248,4 @@ Space resolution is shared by MCP and CLI paths:
 - `src/ormah/adapters/openai_adapter.py`
 - `src/ormah/adapters/tool_schemas.py`
 - `src/ormah/adapters/space_detect.py`
+- `src/ormah/space_detect.py`
