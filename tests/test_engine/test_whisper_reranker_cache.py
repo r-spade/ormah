@@ -1,7 +1,7 @@
 """Whisper, startup and setup against a missing, incomplete or complete reranker cache.
 
 These go through the real cache check and FastEmbed's own ``download_model``. Only the
-Hugging Face calls, the retry sleep and the ONNX load are faked.
+Hugging Face calls, the retry sleep, and the ONNX and tokenizer loads are faked.
 """
 
 from __future__ import annotations
@@ -20,7 +20,14 @@ from ormah.engine.memory_engine import MemoryEngine
 from ormah.setup import _preload_local_models
 
 REVISION = "a" * 40
-REPO_FILES = {"config.json": b"{}", "onnx/model.onnx": b"weights"}
+TOKENIZER_FILES = {"tokenizer.json": b"tokenizer", "tokenizer_config.json": b"settings"}
+REPO_FILES = {"config.json": b"{}", "onnx/model.onnx": b"weights", **TOKENIZER_FILES}
+INCOMPLETE = [
+    "empty directory",
+    "no weights",
+    "no tokenizer.json",
+    "no tokenizer_config.json",
+]
 
 
 class FakeHub:
@@ -31,6 +38,7 @@ class FakeHub:
         self.reachable = False
         self.online_attempts = 0
         self.sleeps: list[float] = []
+        self.sessions = 0
         self._read_cache = model_management.snapshot_download
 
     def model_info(self, repo_id, **kwargs):
@@ -63,18 +71,29 @@ class FakeHub:
             self.model_dir.mkdir(parents=True, exist_ok=True)
         elif state == "no weights":
             self.write_snapshot({"config.json": REPO_FILES["config.json"]})
+        elif state.removeprefix("no ") in TOKENIZER_FILES:
+            lost = state.removeprefix("no ")
+            self.write_snapshot({k: v for k, v in REPO_FILES.items() if k != lost})
         elif state != "missing":
             raise ValueError(state)
 
     def forget_calls(self) -> None:
         self.online_attempts = 0
         self.sleeps.clear()
+        self.sessions = 0
+
+    def load_session(self, model_path, **kwargs):
+        self.sessions += 1
+        if not Path(model_path).is_file():
+            raise RuntimeError(f"{model_path} does not exist")
+        return MagicMock()
 
 
-def load_session(model_path, **kwargs):
-    if not Path(model_path).is_file():
-        raise RuntimeError(f"{model_path} does not exist")
-    return MagicMock()
+def load_tokenizer(model_dir):
+    for name in TOKENIZER_FILES:
+        if not (model_dir / name).exists():
+            raise ValueError(f"Could not find {name} in {model_dir}")
+    return MagicMock(), {}
 
 
 @pytest.fixture
@@ -90,9 +109,9 @@ def hub(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(model_management, "time", SimpleNamespace(sleep=hub.sleeps.append))
     monkeypatch.setattr(
         "fastembed.rerank.cross_encoder.onnx_text_model.load_tokenizer",
-        lambda **kwargs: (MagicMock(), {}),
+        load_tokenizer,
     )
-    monkeypatch.setattr("onnxruntime.InferenceSession", load_session)
+    monkeypatch.setattr("onnxruntime.InferenceSession", hub.load_session)
     return hub
 
 
@@ -139,7 +158,7 @@ def whisper(engine: MemoryEngine) -> dict:
 
 
 @pytest.mark.parametrize("reachable", [False, True], ids=["offline", "online"])
-@pytest.mark.parametrize("state", ["empty directory", "no weights"])
+@pytest.mark.parametrize("state", INCOMPLETE)
 def test_whisper_with_incomplete_cache_stays_off_the_network(hub, start_engine, state, reachable):
     engine = start_engine()
     hub.leave_cache(state)
@@ -153,6 +172,7 @@ def test_whisper_with_incomplete_cache_stays_off_the_network(hub, start_engine, 
 
     assert hub.online_attempts == 0
     assert hub.sleeps == []
+    assert hub.sessions == 0
 
 
 @pytest.mark.parametrize("reachable", [False, True], ids=["offline", "online"])
@@ -204,7 +224,7 @@ def test_whisper_loads_the_reranker_that_setup_completed_after_startup(
     assert hub.online_attempts == 0
 
 
-@pytest.mark.parametrize("state", ["missing", "empty directory", "no weights"])
+@pytest.mark.parametrize("state", ["missing", *INCOMPLETE])
 def test_startup_downloads_a_missing_or_incomplete_reranker(hub, start_engine, state):
     hub.leave_cache(state)
     hub.reachable = True
@@ -215,7 +235,7 @@ def test_startup_downloads_a_missing_or_incomplete_reranker(hub, start_engine, s
     assert whisper(engine)["reranker_enabled"] is True
 
 
-@pytest.mark.parametrize("state", ["missing", "empty directory", "no weights"])
+@pytest.mark.parametrize("state", ["missing", *INCOMPLETE])
 def test_setup_downloads_a_missing_or_incomplete_reranker(hub, settings, state):
     hub.leave_cache(state)
     hub.reachable = True
