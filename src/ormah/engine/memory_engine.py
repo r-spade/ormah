@@ -2165,136 +2165,125 @@ class MemoryEngine:
         return batches
 
     @_serialized_memory_operation
-    def apply_maintenance_results(self, results: dict) -> dict:
+    def apply_maintenance_results(self, results: dict, issued: dict | None = None) -> dict:
         """Apply Claude's maintenance decisions.
 
         Phase 2 of the ``run_maintenance`` two-call protocol.  Accepts
         ``results`` as returned by Claude (edges, merges, consolidations) and
-        applies each decision, returning counts.
+        applies each decision, returning a summary of counts and errors.
 
         The ids come back from an agent, so each decision's ids are resolved to Full
         ids first. A decision naming any id that does not resolve to exactly one memory
         is not applied at all and is counted under ``unresolved``.
+
+        *issued* is the Phase 1 assignment (the job's batches). When it is given, a
+        decision must match what Phase 1 issued for its kind (see
+        ``_outside_assignment``). A merge whose ``merged_content`` would erase a source
+        is refused with or without it. Every decision that was not applied is listed in
+        ``errors`` as ``{kind, ids, reason}``; the rest of the submission still applies.
         """
         from ormah.background.auto_linker import _apply_edge
         from ormah.background.consolidator import _apply_consolidation
 
-        counts: dict[str, int] = {
+        summary: dict[str, Any] = {
             "edges": 0, "merges": 0, "consolidations": 0, "skipped": 0, "unresolved": 0,
+            "errors": [],
         }
 
-        def canonical(kind: str, references: list[str]) -> list[str] | None:
+        def record(kind: str, ids: list, reason: str) -> None:
+            summary["errors"].append({"kind": kind, "ids": ids, "reason": reason})
+            logger.warning(
+                "apply_maintenance_results: %s %s not applied: %s", kind, ids, reason
+            )
+
+        def canonical(kind: str, submitted: list, references: list[str]) -> list[str] | None:
             full_ids: list[str] = []
             for reference in references:
                 resolution = self.resolve_node_reference(reference)
                 if resolution.full_id is None:
-                    logger.warning(
-                        "apply_maintenance_results: %s not applied: %s",
-                        kind,
-                        resolution.problem or f"no memory has the id {reference}",
-                    )
-                    counts["unresolved"] += 1
+                    summary["unresolved"] += 1
+                    record(kind, submitted, resolution.problem or f"node not found: {reference}")
                     return None
                 full_ids.append(resolution.full_id)
             return full_ids
+
+        def apply_edge(e: dict, ids: list[str]) -> str | None:
+            if ids[0] == ids[1]:
+                summary["skipped"] += 1
+                return f"both ends name {ids[0]}"
+            if e["edge_type"] not in _MAINTENANCE_EDGE_TYPES:
+                # `_apply_edge` writes the index row before it builds the markdown
+                # connection, so an unknown type would leave a row nothing backs.
+                summary["skipped"] += 1
+                return f"unknown edge type {e['edge_type']!r}"
+            _apply_edge(
+                self, ids[0], ids[1], e["edge_type"], e.get("reason", ""), similarity=0.0
+            )
+            summary["skipped" if e["edge_type"] == "none" else "edges"] += 1
+            return None
+
+        def apply_merge(m: dict, ids: list[str]) -> str | None:
+            reason = self._merged_content_problem(m.get("merged_content"), ids)
+            if reason is not None:
+                return reason
+            self.execute_merge(
+                ids[0],
+                ids[1],
+                merged_content=m.get("merged_content"),
+                merged_title=m.get("merged_title"),
+            )
+            summary["merges"] += 1
+            return None
+
+        def apply_consolidation(c: dict, ids: list[str]) -> str | None:
+            # A Short id and the Full id of one memory are one source, not two.
+            ids = list(dict.fromkeys(ids))
+            if len(ids) < 2:
+                summary["skipped"] += 1
+                return "it names fewer than two distinct memories"
+            _apply_consolidation(self, ids, c["title"], c["content"], c.get("type", "fact"))
+            summary["consolidations"] += 1
+            return None
+
+        kinds = (
+            ("edge", "edges", lambda e: [e["node_a_id"], e["node_b_id"]], apply_edge),
+            ("merge", "merges", lambda m: [m["keep_id"], m["discard_id"]], apply_merge),
+            ("consolidation", "consolidations", lambda c: list(c["node_ids"]), apply_consolidation),
+        )
 
         # Every alias in the batch is pinned to a Full id before any decision is
         # applied. Resolved one decision at a time, an alias that two memories shared
         # when the agent wrote it becomes unique once an earlier decision removes one
         # of them, and the batch would then act on the survivor.
-        def pinned(kind: str, key: str, references) -> list[tuple[dict, list[str]]]:
-            decisions: list[tuple[dict, list[str]]] = []
+        pinned: dict[str, list[tuple[dict, list, list[str]]]] = {}
+        for kind, key, ids_of, _ in kinds:
+            pinned[kind] = []
             for decision in results.get(key, []):
+                submitted: list = []
                 try:
-                    ids = canonical(kind, list(references(decision)))
+                    submitted = ids_of(decision)
+                    ids = canonical(kind, submitted, submitted)
+                    if ids is None:
+                        continue
+                    reason = self._outside_assignment(kind, decision, ids, issued)
+                    if reason is None:
+                        pinned[kind].append((decision, submitted, ids))
+                        continue
                 except Exception as exc:
-                    logger.warning("apply_maintenance_results: %s failed: %s", kind, exc)
-                    continue
-                if ids is not None:
-                    decisions.append((decision, ids))
-            return decisions
-
-        edges = pinned("edge", "edges", lambda e: (e["node_a_id"], e["node_b_id"]))
-        merges = pinned("merge", "merges", lambda m: (m["keep_id"], m["discard_id"]))
-        consolidations = pinned("consolidation", "consolidations", lambda c: c["node_ids"])
+                    reason = f"{type(exc).__name__}: {exc}"
+                record(kind, submitted, reason)
 
         # At apply time the pinned Full ids are resolved once more: a memory removed by
         # an earlier decision in this batch is now absent, and its decision is dropped.
-        for e, pinned_ids in edges:
-            try:
-                ids = canonical("edge", pinned_ids)
-                if ids is None:
-                    continue
-                if ids[0] == ids[1]:
-                    logger.warning(
-                        "apply_maintenance_results: edge not applied: "
-                        "both ends name %s", ids[0],
-                    )
-                    counts["skipped"] += 1
-                    continue
-                if e["edge_type"] not in _MAINTENANCE_EDGE_TYPES:
-                    # `_apply_edge` writes the index row before it builds the markdown
-                    # connection, so an unknown type would leave a row nothing backs.
-                    logger.warning(
-                        "apply_maintenance_results: edge not applied: "
-                        "unknown edge type %r", e["edge_type"],
-                    )
-                    counts["skipped"] += 1
-                    continue
-                _apply_edge(
-                    self,
-                    ids[0],
-                    ids[1],
-                    e["edge_type"],
-                    e.get("reason", ""),
-                    similarity=0.0,
-                )
-                if e["edge_type"] != "none":
-                    counts["edges"] += 1
-                else:
-                    counts["skipped"] += 1
-            except Exception as exc:
-                logger.warning("apply_maintenance_results: edge failed: %s", exc)
-
-        for m, pinned_ids in merges:
-            try:
-                ids = canonical("merge", pinned_ids)
-                if ids is None:
-                    continue
-                self.execute_merge(
-                    ids[0],
-                    ids[1],
-                    merged_content=m.get("merged_content"),
-                    merged_title=m.get("merged_title"),
-                )
-                counts["merges"] += 1
-            except Exception as exc:
-                logger.warning("apply_maintenance_results: merge failed: %s", exc)
-
-        for c, pinned_ids in consolidations:
-            try:
-                ids = canonical("consolidation", pinned_ids)
-                if ids is None:
-                    continue
-                # A Short id and the Full id of one memory are one source, not two.
-                ids = list(dict.fromkeys(ids))
-                if len(ids) < 2:
-                    logger.warning(
-                        "apply_maintenance_results: consolidation not applied: "
-                        "it names fewer than two distinct memories",
-                    )
-                    counts["skipped"] += 1
-                    continue
-                _apply_consolidation(
-                    self,
-                    ids,
-                    c["title"],
-                    c["content"],
-                    c.get("type", "fact"),
-                )
-                counts["consolidations"] += 1
-            except Exception as exc:
-                logger.warning("apply_maintenance_results: consolidation failed: %s", exc)
+        for kind, _, _, apply in kinds:
+            for decision, submitted, pinned_ids in pinned[kind]:
+                try:
+                    ids = canonical(kind, submitted, pinned_ids)
+                    reason = None if ids is None else apply(decision, ids)
+                except Exception as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                if reason is not None:
+                    record(kind, submitted, reason)
 
         # Record completion timestamp — silences maintenance_due signal for interval_hours.
         try:
@@ -2307,7 +2296,58 @@ class MemoryEngine:
         except Exception as exc:
             logger.warning("apply_maintenance_results: failed to record timestamp: %s", exc)
 
-        return counts
+        return summary
+
+    @staticmethod
+    def _outside_assignment(
+        kind: str, decision: dict, ids: list[str], issued: dict | None
+    ) -> str | None:
+        """Why Phase 1 did not issue this decision, or None when it did.
+
+        The check is by role, not by id alone: a node issued in one pair must not be
+        merged with a node issued in another. An assignment without batches issued
+        nothing, so it supports no decision.
+        """
+        if issued is None:
+            return None
+        if kind == "consolidation":
+            clusters = issued.get("consolidation_clusters") or []
+            if any(set(ids) <= {n["id"] for n in cluster} for cluster in clusters):
+                return None
+            return "the nodes are not from one issued cluster"
+
+        def offered(*names: str) -> bool:
+            return any(
+                {c["node_a"]["id"], c["node_b"]["id"]} == set(ids)
+                for name in names
+                for c in issued.get(name) or []
+            )
+
+        if kind == "merge":
+            return None if offered("merge_candidates") else "the pair is not an issued merge candidate"
+        if offered("link_candidates", "conflict_candidates"):
+            return None
+        # The agent reports a merge pair that is not a duplicate as a "none" edge.
+        if decision.get("edge_type") == "none" and offered("merge_candidates"):
+            return None
+        return "the pair is not an issued link or conflict candidate"
+
+    def _merged_content_problem(self, content: str | None, ids: list[str]) -> str | None:
+        """Why *content* must not replace the merged memories, or None when it can.
+
+        On 2026-10-18 a merge with ``merged_content="placeholder"`` left the survivor
+        with that word as its body and deleted the other memory.
+        """
+        if content is None:
+            return None  # the keeper keeps its own content
+        if not content.strip():
+            return "merged_content is empty"
+        if content.strip().lower() == "placeholder":
+            return 'merged_content is the literal "placeholder"'
+        shorter = min(len(self.file_store.resolve(i).content) for i in ids)
+        if len(content) < shorter:
+            return f"merged_content ({len(content)} chars) is shorter than a source ({shorter})"
+        return None
 
     @staticmethod
     def _pick_keeper(a: MemoryNode, b: MemoryNode) -> tuple[MemoryNode, MemoryNode]:
