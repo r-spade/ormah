@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 from ormah.adapters.cli_adapter import main
+from ormah.cli import main as installed_main
 
 
-def _run_cli(args: list[str], monkeypatch, stdin_text: str | None = None):
+def _run_cli(args: list[str], monkeypatch, stdin_text: str | None = None, entry_point=main):
     """Run the CLI with given args, returning (exit_code, stdout, stderr)."""
     import io
 
@@ -25,7 +28,7 @@ def _run_cli(args: list[str], monkeypatch, stdin_text: str | None = None):
 
     exit_code = 0
     try:
-        main()
+        entry_point()
     except SystemExit as e:
         exit_code = e.code if e.code is not None else 0
 
@@ -743,6 +746,7 @@ def test_whisper_inject_nudge_on_empty_whisper(monkeypatch, tmp_path):
 
 
 def test_whisper_setup_local(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
     code, out, err = _run_cli(["whisper", "setup"], monkeypatch)
     assert code == 0
@@ -769,6 +773,7 @@ def test_whisper_setup_global(monkeypatch, tmp_path):
 
 
 def test_whisper_setup_merges_existing(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.chdir(tmp_path)
     claude_dir = tmp_path / ".claude"
     claude_dir.mkdir()
@@ -780,6 +785,143 @@ def test_whisper_setup_merges_existing(monkeypatch, tmp_path):
     data = json.loads((claude_dir / "settings.local.json").read_text())
     assert data["other"] is True  # preserved
     assert "hooks" in data  # added
+
+
+FOREIGN_PRE_TOOL_USE = [{"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]}]
+
+
+@pytest.fixture(params=["global", "local"])
+def whisper_setup_target(request, monkeypatch, tmp_path):
+    """(argv, settings file) for each file `whisper setup` can write."""
+    home, project = tmp_path / "home", tmp_path / "project"
+    for directory in (home, project):
+        (directory / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(project)
+    if request.param == "global":
+        return ["whisper", "setup", "--global"], home / ".claude" / "settings.json"
+    return ["whisper", "setup"], project / ".claude" / "settings.local.json"
+
+
+def test_whisper_setup_preserves_foreign_hooks(monkeypatch, whisper_setup_target):
+    argv, settings_path = whisper_setup_target
+    foreign_prompt_hook = {"hooks": [{"type": "command", "command": "other-tool"}]}
+    settings_path.write_text(json.dumps({
+        "hooks": {"PreToolUse": FOREIGN_PRE_TOOL_USE, "UserPromptSubmit": [foreign_prompt_hook]},
+    }))
+
+    for _ in range(2):  # a re-run must not duplicate Ormah's own entry
+        code, _out, _err = _run_cli(argv, monkeypatch)
+        assert code == 0
+
+    hooks = json.loads(settings_path.read_text())["hooks"]
+    assert hooks["PreToolUse"] == FOREIGN_PRE_TOOL_USE
+    assert hooks["UserPromptSubmit"][0] == foreign_prompt_hook
+    assert len(hooks["UserPromptSubmit"]) == 2
+    assert {"PreCompact", "SessionEnd"} <= hooks.keys()
+
+
+@pytest.mark.parametrize("broken", ['{"theme": "dark", BROKEN', '["not", "an", "object"]'])
+def test_whisper_setup_leaves_malformed_settings_unchanged(monkeypatch, whisper_setup_target, broken):
+    argv, settings_path = whisper_setup_target
+    settings_path.write_text(broken)
+
+    code, out, _err = _run_cli(argv, monkeypatch)
+
+    assert code == 1
+    assert settings_path.read_text() == broken
+    assert "Wrote hook config" not in out
+
+
+def _enable_shipped_claude_plugin(home: Path) -> dict:
+    """Enable the repo's own plugin at user scope; return the settings that enable it."""
+    plugin_dir = Path(__file__).resolve().parents[2] / "integrations" / "claude-plugin"
+    registry = home / ".claude" / "plugins" / "installed_plugins.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(json.dumps({
+        "version": 2,
+        "plugins": {"ormah@ormah": [{"scope": "user", "installPath": str(plugin_dir)}]},
+    }))
+    settings = {"enabledPlugins": {"ormah@ormah": True}, "hooks": {"PreToolUse": FOREIGN_PRE_TOOL_USE}}
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+    return settings
+
+
+OLD_ORMAH_HOOK = {"hooks": [{"type": "command", "command": "/x/.venv/bin/ormah whisper inject"}]}
+
+
+def _files(root: Path) -> dict[Path, bytes]:
+    return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("local_settings", [
+    None,
+    json.dumps({"hooks": {"PreToolUse": FOREIGN_PRE_TOOL_USE, "UserPromptSubmit": [OLD_ORMAH_HOOK]}}),
+    '{"theme": "dark", BROKEN',
+    '["not", "an", "object"]',
+])
+def test_whisper_setup_changes_nothing_when_the_plugin_is_enabled(
+    monkeypatch, tmp_path, whisper_setup_target, local_settings
+):
+    argv, _settings_path = whisper_setup_target
+    home = tmp_path / "home"
+    settings = _enable_shipped_claude_plugin(home)
+    settings["hooks"]["UserPromptSubmit"] = [OLD_ORMAH_HOOK]
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+    if local_settings is not None:
+        (tmp_path / "project" / ".claude" / "settings.local.json").write_text(local_settings)
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {"ormah": {"command": "/custom/proxy"}}}))
+    for kind in ("agents", "commands"):
+        (home / ".claude" / kind).mkdir()
+        (home / ".claude" / kind / "ormah-maintenance.md").write_text("custom")
+    before = _files(tmp_path)
+
+    code, out, _err = _run_cli(argv, monkeypatch)
+
+    assert code == 0
+    assert "nothing was changed" in out
+    assert "--force" in out
+    assert _files(tmp_path) == before
+
+
+@pytest.mark.parametrize("entry_point", [main, installed_main])
+def test_whisper_setup_force_writes_hooks_beside_the_plugin(
+    monkeypatch, tmp_path, whisper_setup_target, entry_point
+):
+    argv, settings_path = whisper_setup_target
+    settings = _enable_shipped_claude_plugin(tmp_path / "home")
+    settings_path.write_text(json.dumps(settings))
+
+    code, out, _err = _run_cli([*argv, "--force"], monkeypatch, entry_point=entry_point)
+
+    assert code == 0
+    assert "Wrote hook config" in out
+    after = json.loads(settings_path.read_text())
+    assert after["enabledPlugins"] == settings["enabledPlugins"]
+    assert after["hooks"].keys() == {"PreToolUse", "UserPromptSubmit", "PreCompact", "SessionEnd"}
+    assert after["hooks"]["PreToolUse"] == FOREIGN_PRE_TOOL_USE
+
+
+@pytest.mark.parametrize("command", [
+    "ormah whisper store && ./notify-team",
+    "/x/bin/ormah-whisper-store && ./notify-team",
+    "./notify&&/x/bin/ormah whisper store",
+    "./notify;/x/bin/ormah whisper store",
+    "./notify|/x/bin/ormah-whisper-store",
+])
+def test_whisper_setup_keeps_user_commands_that_start_with_ormah(
+    monkeypatch, whisper_setup_target, command
+):
+    argv, settings_path = whisper_setup_target
+    custom = {"hooks": [{"type": "command", "command": command}]}
+    settings_path.write_text(json.dumps({"hooks": {"Stop": [custom], "SessionEnd": [custom]}}))
+
+    code, _out, _err = _run_cli(argv, monkeypatch)
+
+    assert code == 0
+    hooks = json.loads(settings_path.read_text())["hooks"]
+    assert hooks["Stop"] == [custom]
+    assert hooks["SessionEnd"][0] == custom
 
 
 # --- argparse ---

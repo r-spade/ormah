@@ -169,9 +169,10 @@ def _is_ormah_hook(entry: dict) -> bool:
       - CLI (ormah setup): `<...>/ormah whisper inject|store`
       - Plugin wrapper: `<...>/ormah-whisper-inject` | `<...>/ormah-whisper-store`
         (see integrations/claude-plugin/hooks/hooks.json)
-    A third-party command that merely contains the substring "whisper inject"/
-    "whisper store" is never misclassified. Works for install dedup and uninstall
-    alike, and is resilient to the ormah binary path changing between runs.
+    The argv must match exactly: a longer command (`ormah whisper store && ./notify`)
+    is one the user wrote, and removing it would remove their part too.
+    Works for install dedup and uninstall alike, and is resilient to the ormah
+    binary path changing between runs.
     """
     if not isinstance(entry, dict):
         return False
@@ -182,13 +183,13 @@ def _is_ormah_hook(entry: dict) -> bool:
         parts = shlex.split(cmd)
     except ValueError:
         return False
-    if not parts:
-        return False
+    if not parts or any(operator in parts[0] for operator in ";&|"):
+        return False  # `./notify&&/x/bin/ormah`: shlex does not split on shell operators
     name = Path(parts[0]).name
     if name in ("ormah-whisper-inject", "ormah-whisper-store"):
-        return True  # plugin wrapper form
+        return len(parts) == 1  # plugin wrapper form
     return (
-        len(parts) >= 3
+        len(parts) == 3
         and name == "ormah"
         and parts[1] == "whisper"
         and parts[2] in ("inject", "store")
@@ -338,10 +339,8 @@ def _install_hooks(path: str, ormah_hooks: dict) -> bool:
     return True
 
 
-def configure_claude_hooks(ormah_bin: str) -> None:
-    """Write Claude Code hook config to global settings using absolute paths."""
-    settings_path = os.path.expanduser("~/.claude/settings.json")
-
+def claude_whisper_hooks(ormah_bin: str) -> dict:
+    """Return the Claude Code ``hooks`` entries that run the whisper through ``ormah_bin``."""
     hooks: dict = {
         "UserPromptSubmit": [
             {
@@ -378,8 +377,14 @@ def configure_claude_hooks(ormah_bin: str) -> None:
             ]
         }
     ]
+    return hooks
 
-    if _install_hooks(settings_path, hooks):
+
+def configure_claude_hooks(ormah_bin: str) -> None:
+    """Write Claude Code hook config to global settings using absolute paths."""
+    settings_path = os.path.expanduser("~/.claude/settings.json")
+
+    if _install_hooks(settings_path, claude_whisper_hooks(ormah_bin)):
         ok("Whisper hooks installed \u2014 memories flow before every message")
 
 
@@ -697,7 +702,7 @@ def _enabled_plugin_keys(settings_path: Path, plugin_name: str) -> list[str]:
     except (json.JSONDecodeError, ValueError):
         return []
 
-    enabled_plugins = data.get("enabledPlugins", {})
+    enabled_plugins = data.get("enabledPlugins") if isinstance(data, dict) else None
     if not isinstance(enabled_plugins, dict):
         return []
 
