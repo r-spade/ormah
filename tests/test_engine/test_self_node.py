@@ -81,6 +81,24 @@ def test_about_self_creates_defines_edge(engine):
     assert edge["weight"] == 1.0
 
 
+def test_an_explicit_about_self_fact_keeps_the_label_and_its_space(engine):
+    """The person/preference rule is for ingestion only."""
+    node_id, _ = engine.remember(CreateNodeRequest(
+        content="User's timezone is UTC-3.",
+        type=NodeType.fact,
+        space="proj",
+        about_self=True,
+    ))
+
+    node = engine.file_store.load(node_id)
+    assert "about_self" in node.tags
+    assert node.space == "proj"
+    assert engine.db.conn.execute(
+        "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'defines'",
+        (engine.user_node_id, node_id),
+    ).fetchone() is not None
+
+
 def test_about_self_false_no_defines_edge(engine):
     """remember() without about_self should NOT create a defines edge."""
     req = CreateNodeRequest(

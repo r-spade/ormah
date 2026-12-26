@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from ormah.models.node import CreateNodeRequest, NodeType, EdgeType, ConnectRequest
+import pytest
+
+from ormah.models.node import (
+    ConnectRequest,
+    CreateNodeRequest,
+    EdgeType,
+    NodeType,
+    UpdateNodeRequest,
+)
 
 
 def _create_node(engine, title="Test", content="Test content", node_type=NodeType.fact, **kwargs):
@@ -299,3 +307,178 @@ def test_undo_missing_merge_returns_error(engine):
     """Undoing a non-existent merge returns an error string."""
     result = engine.undo_merge("nonexistent-id")
     assert "not found" in result
+
+
+# --- about_self label ---
+
+_LONG = "The kept node wins because its content is the longer one of the two."
+
+
+def _labelled(engine, content, *, ingested, node_type=NodeType.fact, about_self=True):
+    node_id, _ = engine.remember(CreateNodeRequest(
+        content=content,
+        type=node_type,
+        about_self=about_self,
+        tags=["auto-ingested"] if ingested else [],
+    ))
+    return node_id
+
+
+def _self_label(engine, node_id):
+    """(has the tag, has the defines edge from self)."""
+    edge = engine.db.conn.execute(
+        "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'defines'",
+        (engine.user_node_id, node_id),
+    ).fetchone()
+    return "about_self" in engine.file_store.load(node_id).tags, edge is not None
+
+
+@pytest.mark.parametrize(
+    "kept_type, removed_ingested, carried",
+    [
+        (NodeType.fact, True, False),
+        (NodeType.fact, False, True),
+        (NodeType.preference, True, True),
+        (NodeType.person, True, True),
+    ],
+)
+@pytest.mark.parametrize("kept_ingested", [True, False])
+def test_merge_carries_the_self_label_only_when_it_is_valid(
+    engine, kept_type, removed_ingested, carried, kept_ingested
+):
+    kept = _labelled(
+        engine, _LONG, ingested=kept_ingested, node_type=kept_type, about_self=False
+    )
+    removed = _labelled(engine, "Short.", ingested=removed_ingested)
+
+    engine.execute_merge(kept, removed)
+
+    assert engine.file_store.load(removed) is None
+    assert _self_label(engine, kept) == (carried, carried)
+    engine.builder.full_rebuild()  # the markdown must agree with the index
+    assert _self_label(engine, kept) == (carried, carried)
+
+
+@pytest.mark.parametrize("node_type", [NodeType.fact, NodeType.preference])
+def test_merge_leaves_an_explicit_label_on_the_kept_node(engine, node_type):
+    """Also after a second merge: absorbing an ingested node must not void the label."""
+    kept = _labelled(engine, _LONG, ingested=False, node_type=node_type)
+    removed = _labelled(engine, "Short.", ingested=True)
+
+    engine.execute_merge(kept, removed)
+    assert _self_label(engine, kept) == (True, True)
+
+    longer = _labelled(engine, _LONG * 2, ingested=True, about_self=False)
+    engine.execute_merge(kept, longer)
+    assert _self_label(engine, longer) == (True, True)
+
+
+@pytest.mark.parametrize("removed_labelled", [True, False])
+def test_merge_drops_an_invalid_label_from_the_kept_node(engine, removed_labelled):
+    kept = _labelled(engine, _LONG, ingested=True)
+    removed = _labelled(engine, "Short.", ingested=True, about_self=removed_labelled)
+    assert _self_label(engine, kept) == (True, True)
+
+    engine.execute_merge(kept, removed)
+
+    assert engine.file_store.load(removed) is None
+    assert _self_label(engine, kept) == (False, False)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, kept) == (False, False)
+
+
+def test_a_label_carried_from_an_ingested_node_stays_marked_as_ingested(engine):
+    preference = _labelled(
+        engine, _LONG, ingested=False, node_type=NodeType.preference, about_self=False
+    )
+    removed = _labelled(engine, "Short.", ingested=True)
+    engine.execute_merge(preference, removed)
+
+    fact = _labelled(engine, _LONG * 2, ingested=False, about_self=False)
+    engine.execute_merge(preference, fact)
+
+    assert _self_label(engine, fact) == (False, False)
+
+
+@pytest.mark.parametrize("only", ["tag", "edge"])
+def test_merge_carries_tag_and_edge_together_when_the_source_has_only_one(engine, only):
+    kept = _labelled(engine, _LONG, ingested=False, about_self=False)
+    removed, _ = engine.remember(CreateNodeRequest(
+        content="Short.", tags=["about_self"] if only == "tag" else []
+    ))
+    if only == "edge":
+        engine.connect(ConnectRequest(
+            source_id=engine.user_node_id, target_id=removed, edge=EdgeType.defines
+        ))
+
+    engine.execute_merge(kept, removed)
+
+    assert _self_label(engine, kept) == (True, True)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, kept) == (True, True)
+
+
+@pytest.mark.parametrize("on_kept", [True, False])
+def test_merge_carries_a_self_edge_that_only_the_markdown_still_has(engine, on_kept):
+    kept = _labelled(engine, _LONG, ingested=False, about_self=False)
+    removed = _labelled(engine, "Short.", ingested=False, about_self=False)
+    linked = kept if on_kept else removed
+    engine.connect(ConnectRequest(
+        source_id=engine.user_node_id, target_id=linked, edge=EdgeType.defines
+    ))
+    engine.update_node(linked, UpdateNodeRequest(title="Edited"))
+    self_node = engine.file_store.load(engine.user_node_id)
+    assert (linked, EdgeType.defines) in {(c.target, c.edge) for c in self_node.connections}
+
+    engine.execute_merge(kept, removed)
+
+    assert engine.file_store.load(removed) is None
+    assert _self_label(engine, kept) == (True, True)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, kept) == (True, True)
+
+
+def test_a_dropped_self_edge_does_not_return_through_another_edge_from_self(engine):
+    """The markdown rewrite for that other edge must not retarget the defines entry."""
+    kept = _labelled(engine, _LONG, ingested=False, about_self=False)
+    removed = _labelled(engine, "Short.", ingested=True)
+    engine.connect(ConnectRequest(
+        source_id=engine.user_node_id, target_id=removed, edge=EdgeType.related_to
+    ))
+
+    engine.execute_merge(kept, removed)
+    engine.builder.full_rebuild()
+
+    assert _self_label(engine, kept) == (False, False)
+    self_node = engine.file_store.load(engine.user_node_id)
+    assert (kept, EdgeType.related_to) in {(c.target, c.edge) for c in self_node.connections}
+
+
+def test_merging_into_the_self_node_does_not_label_it(engine):
+    removed = _labelled(engine, "User's name is Alice.", ingested=False)
+
+    engine.execute_merge(engine.user_node_id, removed)
+
+    assert engine.file_store.load(removed) is None
+    assert _self_label(engine, engine.user_node_id) == (False, False)
+
+
+@pytest.mark.parametrize("self_first", [True, False])
+def test_merge_keeps_the_self_node_even_when_the_other_node_ranks_higher(engine, self_first):
+    self_id = engine.user_node_id
+    other_label = _labelled(engine, "Prefers tabs.", ingested=False, node_type=NodeType.preference)
+    person = _labelled(
+        engine,
+        engine.file_store.load(self_id).content + " " + _LONG,
+        ingested=True,
+        node_type=NodeType.person,
+    )
+    assert engine.file_store.load(person).tier == engine.file_store.load(self_id).tier
+
+    engine.execute_merge(*((self_id, person) if self_first else (person, self_id)))
+
+    assert engine.file_store.load(self_id) is not None
+    assert engine.file_store.load(person) is None
+    assert _self_label(engine, other_label) == (True, True)
+    engine.builder.full_rebuild()
+    assert _self_label(engine, other_label) == (True, True)

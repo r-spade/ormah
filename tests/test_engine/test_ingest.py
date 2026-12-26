@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from unittest.mock import patch
 
+import pytest
+
 
 _LLM_PATCH = "ormah.background.llm_client.llm_generate"
 
@@ -173,3 +175,80 @@ class TestIngestTruncation:
         prompt = captured_prompt["prompt"]
         marker_count = prompt.count(marker)
         assert marker_count == 500
+
+
+def _has_self_edge(engine, node_id):
+    return engine.db.conn.execute(
+        "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'defines'",
+        (engine.user_node_id, node_id),
+    ).fetchone() is not None
+
+
+class TestIngestAboutSelf:
+    """The Extractor over-labels, so only person/preference keep about_self."""
+
+    def _ingest(self, engine, memory, **kwargs):
+        memory = {
+            "content": "The ormah server listens on port 8787",
+            "title": "Ormah server port",
+            "tags": ["ormah"],
+            **memory,
+        }
+        with patch(_LLM_PATCH, return_value=json.dumps({"memories": [memory]})):
+            result = engine.ingest_conversation(content="A conversation." * 10, **kwargs)
+        assert len(result) == 1
+        return result[0]
+
+    @pytest.mark.parametrize("node_type", ["fact", "decision", "procedure", "not-a-type"])
+    @pytest.mark.parametrize(
+        "label",
+        [{"about_self": True}, {"tags": ["ormah", "about_self"]}],
+        ids=["flag", "tag"],
+    )
+    def test_other_types_are_stored_without_the_label(self, engine, node_type, label):
+        memory = {"type": node_type, **label}
+        dry = self._ingest(engine, memory, space="proj", dry_run=True)
+        node_id = self._ingest(engine, memory, space="proj")["node_id"]
+
+        node = engine.file_store.load(node_id)
+        assert node.tags == ["ormah", "auto-ingested"]
+        assert node.space == "proj"
+        assert not _has_self_edge(engine, node_id)
+        assert dry["about_self"] is False
+        assert dry["tags"] == node.tags
+
+    @pytest.mark.parametrize("node_type", ["person", "preference"])
+    @pytest.mark.parametrize(
+        "label",
+        [{"about_self": True}, {"tags": ["ormah", "about_self"]}],
+        ids=["flag", "tag"],
+    )
+    def test_person_and_preference_keep_the_label(self, engine, node_type, label):
+        memory = {"type": node_type, **label}
+        dry = self._ingest(engine, memory, dry_run=True)
+        node_id = self._ingest(engine, memory)["node_id"]
+
+        node = engine.file_store.load(node_id)
+        assert node.tags.count("about_self") == 1
+        assert node.space is None
+        assert _has_self_edge(engine, node_id)
+        assert dry["about_self"] is True
+        assert dry["tags"] == node.tags
+
+    @pytest.mark.parametrize("value", [False, "false"])
+    def test_an_unlabelled_preference_stays_unlabelled(self, engine, value):
+        memory = {"type": "preference", "about_self": value}
+        dry = self._ingest(engine, memory, dry_run=True)
+        node_id = self._ingest(engine, memory)["node_id"]
+
+        assert "about_self" not in engine.file_store.load(node_id).tags
+        assert not _has_self_edge(engine, node_id)
+        assert dry["about_self"] is False
+
+    def test_the_prompt_asks_for_the_label_only_on_person_and_preference(self, engine):
+        with patch(_LLM_PATCH, return_value='{"memories": []}') as llm:
+            engine.ingest_conversation(content="A conversation." * 10)
+
+        prompt = llm.call_args.args[1]
+        assert '"about_self": true only when "type" is "person" or "preference"' in prompt
+        assert "Set about_self=true" not in prompt

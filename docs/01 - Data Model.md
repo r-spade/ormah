@@ -197,7 +197,9 @@ Important nuance for the current implementation: the graph edge path is the **id
 When a memory is created with `about_self=True`:
 1. The node gets an `about_self` tag
 2. A `defines` edge is created from the self node to the new node (`memory_engine.py:_link_to_self()`)
-3. The consolidator preserves these edges when merging identity-related clusters
+3. Consolidation and merge carry the tag and the edge together to the resulting node, but only when that node is a `person` or `preference`, or when a source with the label is not tagged `auto-ingested` (`memory_engine.py:carried_self_label()`). A merge also removes a label that fails this rule from the kept node
+
+For memories extracted from a transcript, `about_self` is honored only on `person` and `preference`; the Extractor sets it on almost everything. An explicit `remember` call is not restricted.
 
 Identity nodes are tagged with `about_self` which also triggers special FTS behavior -- queries containing "me", "I", "my" get `about_self` injected into the search terms (`index/graph.py:_sanitize_fts_query()`).
 
