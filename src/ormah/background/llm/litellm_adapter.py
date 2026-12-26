@@ -10,9 +10,11 @@ logger = logging.getLogger(__name__)
 
 
 class LiteLLMAdapter(LLMAdapter):
-    def __init__(self, model: str, timeout: int = 60) -> None:
+    def __init__(self, model: str, timeout: int = 60, num_ctx: int | None = None) -> None:
         self.model = model
         self.timeout = timeout
+        # Only Ollama takes num_ctx; hosted providers get it as an unknown field and reject it.
+        self.num_ctx = num_ctx if model.startswith(("ollama/", "ollama_chat/")) else None
 
     def generate(
         self,
@@ -41,6 +43,8 @@ class LiteLLMAdapter(LLMAdapter):
             kwargs["response_format"] = response_format
         elif json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if self.num_ctx is not None:
+            kwargs["num_ctx"] = self.num_ctx
         if temperature is not None:
             kwargs["temperature"] = temperature
         if max_tokens is not None:

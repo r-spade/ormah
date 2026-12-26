@@ -10,13 +10,81 @@ from ormah.store.file_store import UnresolvedNodeReference
 
 logger = logging.getLogger(__name__)
 
+_CONSOLIDATE_PROMPT = """\
+You are consolidating a cluster of semantically similar memories into a single, richer memory. The consolidated memory will be stored as a new working-tier node, and the originals will be demoted to archival (still searchable but deprioritized). This means your output becomes the PRIMARY representation of this knowledge — it must be complete.
 
-def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
+Memories to consolidate:
+{items_text}
+
+## Your task
+
+Synthesize these into ONE memory that is better than any individual original. The result should read as a well-written knowledge base entry — not a list of bullet points stitched together, but a coherent narrative.
+
+## Rules
+
+1. **Preserve every concrete detail**: Names, versions, paths, numbers, dates, specific choices, file locations, command flags. If any original says "bge-base-en-v1.5" or "port 8787", the consolidated version must include it. Never generalize specifics — "chose SQLite" must stay "chose SQLite", not "chose a database".
+
+2. **Preserve all reasoning**: If any memory explains WHY something was decided, what alternative was rejected, or what constraint drove the design, that reasoning MUST appear. Reasoning is the most valuable part of memory — it prevents re-litigating decisions.
+
+3. **Eliminate only true redundancy**: If three memories all state "uses FastAPI", say it once. But if they say different things about FastAPI (routing patterns, middleware choices, deployment config), keep ALL of those distinct facts.
+
+4. **Choose the most valuable type**: Priority order: decision > procedure > observation > concept > fact. If the cluster contains a decision and supporting facts, the consolidated type should be "decision" because that's what makes the memory actionable.
+
+5. **Title for searchability**: Titles get 10x weight in full-text search. Make it specific and keyword-rich. BAD: "Project architecture". GOOD: "Ormah uses FastAPI + SQLite with hybrid FTS/vector search". The title should let someone find this memory by searching for any of its key topics.
+
+6. **Content length**: 3-8 sentences. Long enough to be self-contained, short enough to be scannable. This will be displayed to an AI assistant as context — it needs to absorb it quickly.
+
+Return a JSON object:
+{{
+  "title": "specific, keyword-rich title, 5-15 words",
+  "summary": "consolidated content as a coherent narrative, preserving all unique details",
+  "type": "fact|decision|preference|event|person|project|concept|procedure|goal|observation"
+}}"""
+
+
+def _prompt_overhead_bytes() -> int:
+    """UTF-8 bytes the template costs around the items block.
+
+    Computed from the template itself so it cannot go stale when the prompt is edited.
+    """
+    return len(_CONSOLIDATE_PROMPT.format(items_text="").encode())
+
+
+def _render_item(node: dict) -> str:
+    """One source as it appears in the items block. FULL content -- never a slice (#192).
+
+    ``or ""`` rather than ``get(key, "")``: ``nodes.content`` is nullable and the default only
+    applies to a MISSING key, so a present-but-NULL content would render as the literal string
+    "None" and teach the model that is the source's body. Same idiom as the audit log below.
+    """
+    title = node.get("title") or "Untitled"
+    content = node.get("content") or ""
+    return f"- [{title}]: {content}"
+
+
+def _render_items(cluster: list[dict]) -> str:
+    """The items block exactly as the prompt carries it; the budget measures this same string."""
+    return "\n".join(_render_item(node) for node in cluster)
+
+
+def _fits(cluster: list[dict], max_bytes: int | None) -> bool:
+    return max_bytes is None or len(_render_items(cluster).encode()) <= max_bytes
+
+
+def _find_consolidation_clusters(
+    engine, limit: int = 4, max_bytes: int | None = None
+) -> list[list[dict]]:
     """Find clusters of similar working-tier nodes for consolidation.
 
     Returns up to *limit* clusters, each a list of node dicts (max
     ``engine.settings.consolidation_max_cluster_nodes`` nodes).
     Does NOT call the LLM — pure similarity-based clustering.
+
+    With *max_bytes*, a cluster's rendered items block never exceeds that many UTF-8 bytes.
+    Sources are never truncated (#192): a match that does not fit is left out. Every cluster
+    contains its seed, because matches are only known to be similar to the seed, not to each
+    other. Only the nodes of an emitted cluster are claimed, so whatever is left out can still
+    cluster around another seed in the same run.
     """
     try:
         from ormah.embeddings.vector_store import VectorStore
@@ -50,6 +118,7 @@ def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
 
     clustered_ids: set[str] = set()
     clusters: list[list[dict]] = []
+    oversized: list[str] = []
 
     for row in rows:
         if len(clusters) >= limit:
@@ -59,13 +128,16 @@ def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
         if nid in clustered_ids:
             continue
 
+        cluster = [dict(row)]
+        if not _fits(cluster, max_bytes):
+            oversized.append(nid)
+            continue
+
         node_vec = vec_store.get(nid)
         if node_vec is None:
             continue
 
         similar = vec_store.search(node_vec, limit=20)
-        cluster = [dict(row)]
-        clustered_ids.add(nid)
 
         for match in similar:
             if len(cluster) >= max_nodes:
@@ -81,12 +153,20 @@ def _find_consolidation_clusters(engine, limit: int = 4) -> list[list[dict]]:
             ).fetchone()
             if m_row is None or m_row["tier"] != "working":
                 continue
-            cluster.append(dict(m_row))
-            clustered_ids.add(mid)
+            candidate = dict(m_row)
+            if _fits([*cluster, candidate], max_bytes):
+                cluster.append(candidate)
 
         if len(cluster) >= min_size:
             clusters.append(cluster)
+            clustered_ids.update(node["id"] for node in cluster)
 
+    if oversized:
+        logger.warning(
+            "%d source(s) exceed the consolidation prompt budget (%d bytes) on their own and "
+            "stay working: %s",
+            len(oversized), max_bytes, ",".join(oversized),
+        )
     return clusters
 
 
@@ -196,70 +276,60 @@ def run_consolidation(engine) -> None:
     if not settings.llm_enabled:
         return
 
-    clusters = _find_consolidation_clusters(
-        engine, limit=settings.consolidation_max_clusters_per_run
-    )
-    if not clusters:
+    budget = settings.consolidation_max_prompt_chars - _prompt_overhead_bytes()
+    if budget <= 0:
+        logger.warning(
+            "consolidation prompt budget is %d bytes once the template's own overhead is "
+            "subtracted from ORMAH_CONSOLIDATION_MAX_PROMPT_CHARS (%d); nothing can be "
+            "consolidated this run -- raise the setting",
+            budget, settings.consolidation_max_prompt_chars,
+        )
         return
+
+    clusters = _find_consolidation_clusters(
+        engine, limit=settings.consolidation_max_clusters_per_run, max_bytes=budget
+    )
 
     consolidated_count = 0
     for cluster in clusters:
         try:
-            _consolidate_cluster(engine, cluster)
-            consolidated_count += 1
+            if _consolidate_cluster(engine, cluster):
+                consolidated_count += 1
         except Exception as e:
             logger.warning("Failed to consolidate cluster: %s", e)
 
     if consolidated_count:
-        logger.info("Consolidated %d cluster(s)", consolidated_count)
+        logger.info("Consolidated %d of %d cluster(s)", consolidated_count, len(clusters))
 
 
-def _consolidate_cluster(engine, cluster: list[dict]) -> None:
-    """Consolidate a single cluster using LLM summarization."""
+def _consolidate_cluster(engine, cluster: list[dict]) -> bool:
+    """Consolidate a single cluster using LLM summarization.
+
+    Returns whether a consolidated memory was created; on False every source is unchanged.
+    """
     from ormah.background.llm_client import extract_json, llm_generate
 
-    # Build prompt
-    items = []
-    for node in cluster:
-        title = node.get("title") or "Untitled"
-        content = node.get("content", "")
-        items.append(f"- [{title}]: {content[:300]}")
-    items_text = "\n".join(items)
+    # Build prompt from FULL content, never a slice (#192). The prompt below tells the model its
+    # output "becomes the PRIMARY representation of this knowledge" and that it must "preserve
+    # every concrete detail" -- instructions that are meaningless about text the model was never
+    # shown, and destructive here because _apply_consolidation demotes every source to archival
+    # immediately afterwards. _find_consolidation_clusters keeps the cluster within the prompt
+    # budget; it is never trimmed.
+    prompt = _CONSOLIDATE_PROMPT.format(items_text=_render_items(cluster))
 
-    prompt = f"""\
-You are consolidating a cluster of semantically similar memories into a single, richer memory. The consolidated memory will be stored as a new working-tier node, and the originals will be demoted to archival (still searchable but deprioritized). This means your output becomes the PRIMARY representation of this knowledge — it must be complete.
-
-Memories to consolidate:
-{items_text}
-
-## Your task
-
-Synthesize these into ONE memory that is better than any individual original. The result should read as a well-written knowledge base entry — not a list of bullet points stitched together, but a coherent narrative.
-
-## Rules
-
-1. **Preserve every concrete detail**: Names, versions, paths, numbers, dates, specific choices, file locations, command flags. If any original says "bge-base-en-v1.5" or "port 8787", the consolidated version must include it. Never generalize specifics — "chose SQLite" must stay "chose SQLite", not "chose a database".
-
-2. **Preserve all reasoning**: If any memory explains WHY something was decided, what alternative was rejected, or what constraint drove the design, that reasoning MUST appear. Reasoning is the most valuable part of memory — it prevents re-litigating decisions.
-
-3. **Eliminate only true redundancy**: If three memories all state "uses FastAPI", say it once. But if they say different things about FastAPI (routing patterns, middleware choices, deployment config), keep ALL of those distinct facts.
-
-4. **Choose the most valuable type**: Priority order: decision > procedure > observation > concept > fact. If the cluster contains a decision and supporting facts, the consolidated type should be "decision" because that's what makes the memory actionable.
-
-5. **Title for searchability**: Titles get 10x weight in full-text search. Make it specific and keyword-rich. BAD: "Project architecture". GOOD: "Ormah uses FastAPI + SQLite with hybrid FTS/vector search". The title should let someone find this memory by searching for any of its key topics.
-
-6. **Content length**: 3-8 sentences. Long enough to be self-contained, short enough to be scannable. This will be displayed to an AI assistant as context — it needs to absorb it quickly.
-
-Return a JSON object:
-{{
-  "title": "specific, keyword-rich title, 5-15 words",
-  "summary": "consolidated content as a coherent narrative, preserving all unique details",
-  "type": "fact|decision|preference|event|person|project|concept|procedure|goal|observation"
-}}"""
-
-    raw = llm_generate(engine.settings, prompt, json_mode=True)
+    raw = llm_generate(engine.settings, prompt, json_mode=True, route="consolidation")
     if raw is None:
-        return
+        # Without this the failure is invisible: llm_generate returns None on timeout, connect
+        # error or a disabled provider, the adapter's own warning names neither the job nor the
+        # cluster, and run_consolidation's closing report is guarded by `if consolidated_count:`.
+        # A run where every consolidation failed would emit nothing at all, so the daily job
+        # looks green while the working tier silently stops being curated.
+        logger.warning(
+            "consolidation produced no output for %d source(s) (prompt was %d chars); "
+            "sources left working: %s",
+            len(cluster), len(prompt), ",".join(str(n.get("id")) for n in cluster),
+        )
+        return False
 
     result = json.loads(extract_json(raw))
     title = result.get("title", "Consolidated memory")
@@ -267,7 +337,21 @@ Return a JSON object:
     node_type = result.get("type", "fact")
 
     if not summary:
-        return
+        logger.warning(
+            "consolidation returned an empty summary for %d source(s); sources left working: %s",
+            len(cluster), ",".join(str(n.get("id")) for n in cluster),
+        )
+        return False
 
     node_ids = [n["id"] for n in cluster]
-    _apply_consolidation(engine, node_ids, title, summary, node_type)
+    new_id = _apply_consolidation(engine, node_ids, title, summary, node_type)
+    # Audit trail (#192): the sources are demoted to archival by the call above, so this summary
+    # becomes what gets read instead of them. Recording both sizes makes a consolidation that
+    # shed too much visible in the logs without re-measuring the store by hand.
+    logger.info(
+        "consolidated %d sources into %s: source_chars=%d summary_chars=%d sources=%s",
+        len(node_ids), new_id,
+        sum(len(n.get("content") or "") for n in cluster), len(summary),
+        ",".join(node_ids),
+    )
+    return True
